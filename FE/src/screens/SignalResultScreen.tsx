@@ -18,11 +18,9 @@ import {
 
 import {
   MOOD_CONTEXTS,
-  getSignalsByMood,
   type MoodContextKey,
-  type MoodKey,
-  type SignalData,
-} from "../data/demoSignals";
+} from "../data/moodTypes";
+import type { MoodKey, SignalData } from "../data/moodTypes";
 
 import type { CultureArticle } from "../data/cultureData";
 import { loadCultureArticles } from "../data/contentService";
@@ -42,6 +40,7 @@ interface SignalResultScreenProps {
   onToggleAction: (completed: boolean) => void;
   onGoToCompletion?: () => void;
   isSaved?: boolean;
+  savePhase?: "saving" | "retry";
   onSaveToAccount: () => void;
   onRefreshSignal: () => void;
   onGoToDiary: () => void;
@@ -73,6 +72,7 @@ export const SignalResultScreen: React.FC<SignalResultScreenProps> = ({
   onToggleAction,
   onGoToCompletion,
   isSaved = false,
+  savePhase,
   onSaveToAccount,
   onRefreshSignal,
   onGoToDiary,
@@ -125,23 +125,14 @@ export const SignalResultScreen: React.FC<SignalResultScreenProps> = ({
         }
       })
       .catch(() => {
-        if (active) {
-          const fallbackCount = getSignalsByMood(signal.mood).filter(
-            (item) => (item.contextKey ?? "general") === contextKey
-          ).length;
-          setAvailableCount(fallbackCount);
-        }
+        if (active) setAvailableCount(0);
       });
     return () => {
       active = false;
     };
   }, [signal.mood, contextKey]);
 
-  const fallbackCount = getSignalsByMood(signal.mood).filter(
-    (item) => (item.contextKey ?? "general") === contextKey
-  ).length;
-
-  const canRefresh = availableCount !== null ? availableCount > 1 : fallbackCount > 1;
+  const canRefresh = availableCount !== null && availableCount > 1;
 
   const handleRefreshClick = async () => {
     if (!canRefresh || isRefreshing) return;
@@ -165,7 +156,7 @@ export const SignalResultScreen: React.FC<SignalResultScreenProps> = ({
       reason: "Một hướng tìm hiểu không gian sinh hoạt và ký ức cộng đồng.",
     },
     study: {
-      articleId: "bai-choi-hoi-an",
+      articleId: "dien-hon-chen",
       reason: "Tìm hiểu cách nghệ thuật dân gian được truyền dạy và tiếp nối.",
     },
     work: {
@@ -330,7 +321,7 @@ export const SignalResultScreen: React.FC<SignalResultScreenProps> = ({
             <div>
               {/* Header bức trướng: Badge triện & Kiểm định */}
               <div className="flex items-center justify-between gap-2 mb-3">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-accent bg-accent/8 px-3 py-1 rounded-full border border-accent/15">
+                <span id="reflection-scroll-title" className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-accent bg-accent/8 px-3 py-1 rounded-full border border-accent/15">
                   <Flower2 className="w-3.5 h-3.5" />
                   <span>{signal.badge || "Chiêm nghiệm tâm an"}</span>
                 </span>
@@ -458,11 +449,18 @@ export const SignalResultScreen: React.FC<SignalResultScreenProps> = ({
                     <span>
                       {copyState === "copying"
                         ? "Đang sao chép..."
-                        : "Sao chép liên kết"}
+                        : copyState === "error"
+                          ? "Không thể sao chép"
+                          : "Sao chép liên kết"}
                     </span>
                   </>
                 )}
               </button>
+              {copyState === "error" && (
+                <p role="alert" className="text-xs text-rose-700 dark:text-rose-300 mt-1">
+                  Trình duyệt chưa cho phép sao chép. Vui lòng chép liên kết từ thanh địa chỉ.
+                </p>
+              )}
             </div>
           </section>
 
@@ -542,6 +540,8 @@ export const SignalResultScreen: React.FC<SignalResultScreenProps> = ({
               <button
                 type="button"
                 onClick={isSaved ? onGoToDiary : onSaveToAccount}
+                disabled={savePhase === "saving"}
+                aria-busy={savePhase === "saving"}
                 className={`signal-save-btn ${
                   isSaved ? "signal-save-btn--saved" : ""
                 }`}
@@ -552,14 +552,17 @@ export const SignalResultScreen: React.FC<SignalResultScreenProps> = ({
                   }`}
                 />
                 <span>
-                  {isSaved
-                    ? "Đã lưu — Xem trong Góc của tôi"
+                  {savePhase === "saving" ? "Đang lưu…"
+                    : isSaved ? "Đã lưu — Xem trong Góc của tôi"
+                    : savePhase === "retry" ? "Thử lưu lại"
                     : "Lưu vào Góc của tôi"}
                 </span>
               </button>
 
-              <p className="mt-2.5 text-xs text-center text-muted leading-relaxed">
-                Bạn có thể lưu giữ lời chiêm nghiệm này vào sổ tay bất cứ lúc nào.
+              <p role="status" className="mt-2.5 text-xs text-center text-muted leading-relaxed">
+                {savePhase === "saving" ? "Đang chờ xác nhận từ máy chủ…"
+                  : !isSaved && savePhase === "retry" ? "Chưa xác nhận được lần lưu này. Kết quả và ghi chú vẫn ở đây."
+                  : "Bạn có thể lưu giữ lời chiêm nghiệm này vào sổ tay bất cứ lúc nào."}
               </p>
               <p className="mt-2 text-[11.5px] text-center text-muted/75 italic">
                 “Vạn dặm đường xa, khởi từ bước chân vững vàng.”
@@ -660,7 +663,7 @@ export const SignalResultScreen: React.FC<SignalResultScreenProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenCultureArticle(suggestedArticle.id)}
-                className="guest-secondary-btn text-xs sm:text-sm h-10 px-4 group"
+                className="inline-flex items-center justify-center gap-2 h-10 px-4 rounded-xl border border-line bg-surface text-xs sm:text-sm font-semibold text-ink hover:border-accent/40 hover:bg-surface-soft transition-colors cursor-pointer group"
               >
                 <span>Đọc bài văn hóa</span>
                 <ArrowRight className="w-4 h-4 text-accent transition-transform duration-300 group-hover:translate-x-1" />

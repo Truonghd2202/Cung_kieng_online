@@ -22,6 +22,18 @@ export type SessionRefreshResult =
   | { status: "invalid" }
   | { status: "unavailable"; error: ApiError };
 
+// Client-side consistency check only. The server authenticates the signed token.
+function identity(token: string | null): {sub?: string; sid?: string} | null {
+  if (!token) return null;
+  try {
+    const encoded = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const value = JSON.parse(atob(encoded));
+    return typeof value?.sub === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 const SESSION_CHANGED = "Phiên đăng nhập đã thay đổi. Vui lòng tải lại dữ liệu của tài khoản hiện tại.";
 
 function toConnectionError(error: unknown): ApiError {
@@ -47,6 +59,7 @@ export function createSessionApiClient(options: {
   baseUrl: string;
   fetcher?: typeof fetch;
   rememberMe?: () => boolean;
+  onSessionEnd?: (reason: "expired" | "inactive" | "role" | "changed") => void;
 }) {
   const fetcher = options.fetcher || fetch;
   let accessToken: string | null = null;
@@ -68,6 +81,11 @@ export function createSessionApiClient(options: {
     return sessionGeneration;
   }
 
+  function endSession(reason: "expired" | "inactive" | "role" | "changed") {
+    beginSessionTransition();
+    options.onSessionEnd?.(reason);
+  }
+
   function isSessionCurrent(generation: number) {
     return generation === sessionGeneration;
   }
@@ -85,11 +103,17 @@ export function createSessionApiClient(options: {
     if (refreshRequest?.generation === expectedGeneration) return refreshRequest.promise;
 
     const startingToken = accessToken;
+    let remember = false;
+    try {
+      remember = options.rememberMe?.() === true;
+    } catch {
+      // Storage can be blocked. Keep the renewed cookie session-only.
+    }
     const promise = (async (): Promise<SessionRefreshResult> => {
       try {
         const response = await fetcher(resolveUrl("/auth/refresh"), {
           method: "POST",
-          headers: { "x-remember-me": options.rememberMe?.() ? "1" : "0" },
+          headers: { "x-remember-me": remember ? "1" : "0" },
           credentials: "include",
         });
         let payload: ApiEnvelope<{ accessToken: string }>;
@@ -105,7 +129,13 @@ export function createSessionApiClient(options: {
         }
         if (!isSessionCurrent(expectedGeneration)) return { status: "invalid" };
         const token = payload.data?.accessToken;
-        if (!token) throw new ApiError(502, "Máy chủ chưa xác nhận phiên đăng nhập.");
+        if (typeof token !== "string" || !token.trim()) throw new ApiError(502, "Máy chủ chưa xác nhận phiên đăng nhập.");
+        const previous = identity(startingToken);
+        const next = identity(token);
+        if (previous && (previous.sub !== next?.sub || (previous.sid && previous.sid !== next?.sid))) {
+          if (accessToken === startingToken) endSession("changed");
+          return { status: "invalid" };
+        }
         // Another request may already have rotated the token within this same session.
         if (accessToken === startingToken) accessToken = token;
         return { status: "authenticated", token: accessToken || token };
@@ -118,12 +148,15 @@ export function createSessionApiClient(options: {
           status: "unavailable",
           error: toConnectionError(error),
         };
-      } finally {
-        if (refreshRequest?.generation === expectedGeneration) refreshRequest = null;
       }
     })();
     refreshRequest = { generation: expectedGeneration, promise };
-    return promise;
+    // Even a synchronous setup failure must release this request after publication.
+    try {
+      return await promise;
+    } finally {
+      if (refreshRequest?.promise === promise) refreshRequest = null;
+    }
   }
 
   async function request<T>(path: string, init: RequestInit = {}, retryAuth = true): Promise<T> {
@@ -145,8 +178,11 @@ export function createSessionApiClient(options: {
     assertSession(generation);
     const createsSession = ["/auth/login", "/auth/google", "/auth/register", "/auth/refresh"].includes(path);
     if (response.status === 401 && requestToken && retryAuth && !createsSession && path !== "/auth/logout") {
-      const refreshed = await refreshAccessTokenState(generation);
+      const refreshed = accessToken && accessToken !== requestToken
+        ? { status: "authenticated" as const, token: accessToken }
+        : await refreshAccessTokenState(generation);
       assertSession(generation);
+      if (refreshed.status === "unavailable") throw refreshed.error;
       const retryToken = accessToken;
       if (refreshed.status === "authenticated" && retryToken) {
         const retryHeaders = new Headers(init.headers);
@@ -162,7 +198,19 @@ export function createSessionApiClient(options: {
       }
     }
 
-    const payload = await parseResponse<T>(response);
+    let payload: ApiEnvelope<T>;
+    try {
+      payload = await parseResponse<T>(response);
+    } catch (error) {
+      assertSession(generation);
+      if (requestToken && !createsSession && path !== "/auth/logout" && error instanceof ApiError) {
+        const code = error.errors?.[0]?.code;
+        if (error.status === 401) endSession("expired");
+        else if (error.status === 403 && code === "ACCOUNT_INACTIVE") endSession("inactive");
+        else if (error.status === 403 && code === "ROLE_CHANGED") endSession("role");
+      }
+      throw error;
+    }
     // The account can change while response.json() is reading the body.
     assertSession(generation);
     return payload.data as T;

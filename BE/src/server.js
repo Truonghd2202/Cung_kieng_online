@@ -4,20 +4,25 @@ const prisma = require("./config/prisma");
 const logger = require("./utils/logger");
 
 let server;
-// Trigger nodemon reload: 2026-10-13
+let stopLunar, stopMemorial, stopPush, stopCommerce;
 async function start() {
-  if (env.TLTL_DEMO_AUTO_PUBLISH) {
-    logger.info("Starting stateless demo mode without a database connection");
-  } else {
-    await prisma.$queryRaw`SELECT 1`;
-  }
+  await prisma.$queryRaw`SELECT 1`;
   server = app.listen(env.PORT, () => {
+    if (process.env.LUNAR_REMINDERS_ENABLED === "true") {
+      stopLunar = require("./jobs/lunarReminder.job").start(prisma,logger);
+    }
+    if (process.env.MEMORIAL_REMINDERS_ENABLED === "true") {
+      stopMemorial = require("./jobs/memorialReminder.job").start(prisma,logger);
+    }
+    stopPush = require("./jobs/push-dispatch.job").start(prisma,env,logger);
+    stopCommerce = require("./jobs/commerce-housekeeping.job").start(prisma,logger);
     logger.info(`API listening on port ${env.PORT}`);
   });
 }
 
 async function shutdown(signal) {
   logger.info(`Received ${signal}; shutting down`);
+  await Promise.all([stopLunar?.(),stopMemorial?.(),stopPush?.(),stopCommerce?.()]);
   if (server) await new Promise((resolve) => server.close(resolve));
   await prisma.$disconnect();
   process.exit(0);

@@ -1,4 +1,6 @@
-import { toast } from "../components/ui/Toast";
+import { getSessionGeneration, isSessionCurrent } from "../lib/api";
+import { AccountSecurity } from "../components/AccountSecurity";
+import { createClearTask, type ClearResult } from "../lib/clearTask";
 import React, { useState, useEffect } from "react";
 import {
   User,
@@ -11,7 +13,6 @@ import {
   ShieldCheck,
   CheckCircle2,
   Sparkles,
-  Camera,
   Edit2,
   Check,
   AlertTriangle,
@@ -24,7 +25,7 @@ import type { ThemePreference } from "../hooks/useTheme";
 import { CULTURAL_TOPICS } from "../data/culturalTopics";
 import { AppDialog } from "../components/AppDialog";
 import type { UserSettings } from "../data/userService";
-import { hasProductAnalyticsConsent, setProductAnalyticsConsent, trackProductEvent } from "../data/productAnalytics";
+import { subscribeAnalytics, hasProductAnalyticsConsent, setProductAnalyticsConsent, trackProductEvent } from "../data/productAnalytics";
 
 import { PushNotificationSettings } from "../components/PushNotificationSettings";
 
@@ -32,25 +33,33 @@ interface SettingsScreenProps {
   onBackToAccount: () => void;
   onGoToHome: () => void;
   themePreference: ThemePreference;
+  savingTheme: boolean;
   onChangeTheme: (theme: ThemePreference) => Promise<boolean>;
   selectedTopics: string[];
   onChangeTopics: (topics: string[]) => Promise<boolean>;
   userSettings: UserSettings;
   onChangeNotifications: (
-    notifications: Pick<UserSettings, "emailNotifications" | "pushNotifications">
+    key: "emailNotifications" | "pushNotifications", enabled: boolean
   ) => Promise<boolean>;
   user?: { name: string; email: string } | null;
   onUpdateProfile?: (
     updated: { name: string; email?: string }
   ) => Promise<boolean>;
+  onSecurityComplete: (changed: boolean) => void;
   onLogout?: () => void;
-  onClearAllLocalData?: () => boolean | Promise<boolean>;
+  onClearPersonalContent: (localOnly: boolean) => Promise<ClearResult>;
+  onDeleteAccount?: (payload: {
+    confirmEmail: string;
+    confirmText: "XOA TAI KHOAN";
+    password?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onBackToAccount,
   onGoToHome,
   themePreference,
+  savingTheme,
   onChangeTheme,
   selectedTopics,
   onChangeTopics,
@@ -58,33 +67,41 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onChangeNotifications,
   user,
   onUpdateProfile,
+  onSecurityComplete,
   onLogout,
-  onClearAllLocalData,
+  onClearPersonalContent,
+  onDeleteAccount,
 }) => {
-  const [analyticsConsent, setAnalyticsConsent] = useState(hasProductAnalyticsConsent);
+  const analyticsConsent = React.useSyncExternalStore(subscribeAnalytics, hasProductAnalyticsConsent, () => false);
+  const [analyticsError, setAnalyticsError] = useState("");
 
   // Profile Edit State
-  const [displayName, setDisplayName] = useState(user?.name || "An Nhiên");
+  const displayName = user?.name?.trim() || "";
+  const nameLock = React.useRef(false);
+  const [nameSaved, setNameSaved] = useState(false);
   const [isEditingName, setIsEditingName] = useState(false);
   const [tempName, setTempName] = useState(displayName);
   const [nameSaveError, setNameSaveError] = useState("");
   const [isSavingName, setIsSavingName] = useState(false);
 
-  // Đồng bộ displayName khi user prop từ App thay đổi
   useEffect(() => {
-    if (user?.name) {
-      setDisplayName(user.name);
-      setTempName(user.name);
-    }
-  }, [user?.name]);
-
+    setNameSaved(false);
+    setNameSaveError("");
+    setIsEditingName(false);
+  }, [user?.email]);
 
   const [topicsSaveStatus, setTopicsSaveStatus] = useState<
     "idle" | "saving" | "success" | "error"
   >("idle");
-  const [settingsSaveStatus, setSettingsSaveStatus] = useState<
-    "idle" | "saving" | "success" | "error"
-  >("idle");
+  type Channel = "emailNotifications" | "pushNotifications";
+  type ChannelStatus = "saving" | "success" | "error";
+  const [channelStatus, setChannelStatus] = useState<Partial<Record<Channel, ChannelStatus>>>({});
+  const channelLocks = React.useRef(new Set<Channel>());
+  useEffect(() => {
+    channelLocks.current = new Set<Channel>();
+    setChannelStatus({});
+    return () => { channelLocks.current = new Set<Channel>(); };
+  }, [user?.email]);
 
   useEffect(() => {
     setTopicsSaveStatus("idle");
@@ -95,9 +112,53 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [dataClearedNotice, setDataClearedNotice] = useState(false);
   const [clearDataError, setClearDataError] = useState("");
 
+  // Modal confirm permanent account deletion
+  const [showDeleteAccount, setShowDeleteAccount] = useState(false);
+  const [deleteEmail, setDeleteEmail] = useState("");
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [deletePassword, setDeletePassword] = useState("");
+  const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState("");
+
+  const closeDeleteAccountDialog = () => {
+    if (deletingAccount) return;
+    setShowDeleteAccount(false);
+    setDeleteAccountError("");
+  };
+
+  const handleConfirmDeleteAccount = async () => {
+    if (deletingAccount || !onDeleteAccount) return;
+    if (!deleteAcknowledged || deleteConfirmText.trim() !== "XOA TAI KHOAN") {
+      setDeleteAccountError("Vui lòng nhập đúng “XOA TAI KHOAN” và xác nhận đồng ý.");
+      return;
+    }
+    setDeletingAccount(true);
+    setDeleteAccountError("");
+    try {
+      const result = await onDeleteAccount({
+        confirmEmail: deleteEmail.trim(),
+        confirmText: "XOA TAI KHOAN",
+        ...(deletePassword ? { password: deletePassword } : {}),
+      });
+      if (!result.ok) {
+        setDeleteAccountError(result.error || "Không thể xóa tài khoản. Vui lòng thử lại.");
+        return;
+      }
+      setShowDeleteAccount(false);
+    } catch (err) {
+      setDeleteAccountError(
+        err instanceof Error ? err.message : "Không thể xóa tài khoản. Vui lòng thử lại.",
+      );
+    } finally {
+      setDeletingAccount(false);
+    }
+  };
+
 
 
   const handleSaveName = async () => {
+    if (isSavingName || nameLock.current) return;
     setNameSaveError("");
 
     const cleanName = tempName.trim();
@@ -112,6 +173,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       return;
     }
 
+    if (cleanName === displayName) return;
+    nameLock.current = true;
     setIsSavingName(true);
     let saved = false;
 
@@ -120,46 +183,51 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     } catch {
       saved = false;
     } finally {
+      nameLock.current = false;
       setIsSavingName(false);
     }
 
     if (!saved) {
       setNameSaveError(
-        "Chưa hoàn tất lưu tên. Nội dung bạn nhập vẫn được giữ; hãy thử lại. Nếu lỗi tiếp tục, hãy tải lại trang để kiểm tra hồ sơ."
+        "Chưa lưu được tên. Bạn có thể kiểm tra kết nối và thử lại."
       );
       return;
     }
 
-    setDisplayName(cleanName);
-    setTempName(cleanName);
+    setNameSaved(true);
     setIsEditingName(false);
   };
 
 
 
+  const [clearTask] = useState(createClearTask);
+  const clearOwner = React.useRef<{ generation: number; email: string } | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [localOnly, setLocalOnly] = useState(false);
+  const closeClearDialog = () => {
+    if (!clearTask.busy()) setShowClearConfirm(false);
+  };
   const handleConfirmClearData = async () => {
-    setClearDataError("");
-    setDataClearedNotice(false);
-
-    let success = false;
-
-    try {
-      success = await onClearAllLocalData?.() === true;
-    } catch {
-      success = false;
-    }
-
-    if (!success) {
-      setClearDataError(
-        "Chưa hoàn tất việc xóa dữ liệu. Bạn có thể thử lại hoặc đóng hộp này và tải lại trang để kiểm tra các mục còn lưu."
-      );
-
-      // Giữ hộp xác nhận mở để người dùng thấy lỗi.
+    if (clearTask.busy() || (!clearTask.localOnly() && !acknowledged)) return;
+    const owner = clearOwner.current;
+    if (!owner || !user?.email || owner.email !== user.email || !isSessionCurrent(owner.generation)) {
+      setClearDataError("Phiên đã thay đổi. Hãy đóng hộp thoại và kiểm tra lại tài khoản.");
       return;
     }
-
-    setShowClearConfirm(false);
-    setDataClearedNotice(true);
+    setClearing(true);
+    setClearDataError("");
+    const result = await clearTask.run(onClearPersonalContent);
+    setClearing(false);
+    setLocalOnly(clearTask.localOnly());
+    if (result === "done") {
+      setShowClearConfirm(false);
+      setDataClearedNotice(true);
+    } else {
+      setClearDataError(clearTask.localOnly()
+        ? "Máy chủ đã xóa nội dung. Chưa thể dọn bộ nhớ trình duyệt. Hãy kiểm tra quyền lưu trữ rồi thử lại trên thiết bị này."
+        : "Chưa xác nhận được kết quả xóa. Hãy kiểm tra lại nội dung trước khi gửi yêu cầu mới.");
+    }
   };
 
   const handleToggleTopic = async (topicId: string) => {
@@ -174,27 +242,22 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setTopicsSaveStatus(saved ? "success" : "error");
   };
 
-  const handleThemeChange = async (theme: ThemePreference) => {
-    if (settingsSaveStatus === "saving") return;
-    setSettingsSaveStatus("saving");
-    const saved = await onChangeTheme(theme);
-    setSettingsSaveStatus(saved ? "success" : "error");
-  };
-
-  const handleNotificationChange = async (
-    key: "emailNotifications" | "pushNotifications"
-  ) => {
-    if (settingsSaveStatus === "saving") return;
-    setSettingsSaveStatus("saving");
-    const saved = await onChangeNotifications({
-      emailNotifications: key === "emailNotifications"
-        ? !userSettings.emailNotifications
-        : userSettings.emailNotifications,
-      pushNotifications: key === "pushNotifications"
-        ? !userSettings.pushNotifications
-        : userSettings.pushNotifications,
-    });
-    setSettingsSaveStatus(saved ? "success" : "error");
+  const handleNotificationChange = async (key: Channel) => {
+    const locks = channelLocks.current;
+    if (locks.has(key)) return;
+    locks.add(key);
+    setChannelStatus(prev => ({ ...prev, [key]: "saving" }));
+    let saved = false;
+    try {
+      saved = await onChangeNotifications(key, !userSettings[key]);
+    } catch {
+      saved = false;
+    } finally {
+      locks.delete(key);
+      if (locks === channelLocks.current) {
+        setChannelStatus(prev => ({ ...prev, [key]: saved ? "success" : "error" }));
+      }
+    }
   };
 
   return (
@@ -247,32 +310,17 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 Thông tin người dùng
               </h3>
               <p className="text-sm text-muted mb-6">
-                Thông tin hiển thị khi check-in tâm trạng và lưu giữ các mục chiêm nghiệm.
+                Tên hiển thị được dùng trong lời chào và Góc của tôi.
               </p>
 
-              {/* Avatar Row */}
-              <div className="flex items-center justify-between p-4 rounded-panel bg-surface border border-line mb-5">
-                <div className="flex items-center gap-3.5">
-                  <div className="w-14 h-14 rounded-full overflow-hidden bg-surface border border-line">
-                    <span className="grid h-full w-full place-items-center bg-accent-soft font-display text-2xl font-semibold text-accent" aria-hidden="true">
-                      {displayName.trim().charAt(0).toUpperCase()}
-                    </span>
-                  </div>
-                  <div>
-                    <div className="font-bold text-sm text-ink">Ảnh đại diện người dùng</div>
-                    <div className="text-xs text-muted">Định dạng JPG, PNG • Chỉ lưu tại bộ nhớ máy</div>
-                  </div>
+              <div className="mb-5 flex items-center gap-3 rounded-xl bg-accent-soft px-4 py-3">
+                <span aria-hidden="true" className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-surface font-display text-xl font-bold text-accent">
+                  {Array.from(displayName || "?")[0]?.toLocaleUpperCase("vi-VN")}
+                </span>
+                <div className="min-w-0">
+                  <p className="text-xs text-muted">Tài khoản đang dùng</p>
+                  <p className="[overflow-wrap:anywhere] font-semibold text-ink">{displayName || "Chưa đặt tên"}</p>
                 </div>
-
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="text-xs border-line gap-1.5"
-                  onClick={() => toast.info("Tính năng đổi ảnh đại diện cá nhân hóa từ tệp tin sẽ có khi mở rộng bộ nhớ.", "Ảnh đại diện")}
-                >
-                  <Camera className="w-3.5 h-3.5 text-accent" />
-                  <span>Đổi ảnh</span>
-                </Button>
               </div>
 
               {/* Fields */}
@@ -282,45 +330,63 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     Tên hiển thị:
                   </label>
                   {isEditingName ? (
-                    <div className="flex gap-2">
+                    <div className="grid grid-cols-2 gap-2 sm:flex">
                       <input
                         id="settings-display-name"
                         type="text"
-                        maxLength={80}
+                        maxLength={120}
+                        disabled={isSavingName}
                         autoFocus
                         aria-invalid={Boolean(nameSaveError)}
                         aria-describedby={
-                          nameSaveError ? "settings-name-error" : undefined
+                          nameSaveError ? "settings-name-limit settings-name-error" : "settings-name-limit"
                         }
+                        onKeyDown={event => {
+                          if (event.nativeEvent.isComposing || isSavingName) return;
+                          if (event.key === "Enter") { event.preventDefault(); void handleSaveName(); }
+                          if (event.key === "Escape") { setTempName(displayName); setNameSaveError(""); setIsEditingName(false); }
+                        }}
                         value={tempName}
                         onChange={(e) => {
                           setTempName(e.target.value);
                           setNameSaveError("");
                         }}
-                        className="min-w-0 flex-1 px-3 py-2 rounded-control border border-accent bg-surface text-base text-ink font-medium outline-none"
+                        className="col-span-2 min-h-11 min-w-0 flex-1 px-3 py-2 rounded-control border border-accent bg-surface text-base text-ink font-medium outline-none"
                       />
-                      <Button size="sm" onClick={() => void handleSaveName()} disabled={isSavingName} className="text-xs bg-action text-white">
-                        {isSavingName ? "Đang lưu..." : "Lưu"}
+                      <Button size="sm" onClick={() => void handleSaveName()} disabled={isSavingName || !tempName.trim() || tempName.trim() === displayName} className="min-h-11 text-sm bg-action text-white">
+                        {isSavingName ? "Đang lưu…" : "Lưu"}
                       </Button>
+                      <button type="button" disabled={isSavingName} className="min-h-11 px-1 text-sm text-accent" onClick={() => {
+                        setTempName(displayName); setNameSaveError(""); setIsEditingName(false);
+                      }}>Hủy</button>
                     </div>
                   ) : (
                     <div className="flex items-center justify-between px-3.5 py-2.5 rounded-xl border border-line bg-surface text-xs font-medium">
                       <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                        {displayName}
+                        {displayName || "Chưa đặt tên"}
                       </span>
                       <button
                         onClick={() => {
                           setTempName(displayName);
                           setNameSaveError("");
+                          setNameSaved(false);
                           setIsEditingName(true);
                         }}
-                        className="text-accent hover:underline flex items-center gap-1 cursor-pointer shrink-0"
+                        aria-label="Sửa tên hiển thị" className="min-h-11 px-2 text-accent hover:underline flex items-center gap-1 cursor-pointer shrink-0"
                       >
                         <Edit2 className="w-3 h-3" />
                         <span>Sửa</span>
                       </button>
                     </div>
                   )}
+                  {isEditingName && (
+                    <p id="settings-name-limit" className="mt-2 text-xs text-muted">
+                      Tối đa 120 ký tự · {tempName.length}/120
+                    </p>
+                  )}
+                  <span role="status" className="block text-sm text-accent">
+                    {nameSaved ? "Đã lưu tên hiển thị." : ""}
+                  </span>
                   {nameSaveError && (
                     <p
                       id="settings-name-error"
@@ -333,12 +399,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 </div>
 
                 <div>
-                  <div className="block text-xs font-semibold text-ink mb-1.5">Địa chỉ hòm thư (Email):</div>
-                  <div className="px-3.5 py-2.5 rounded-xl border border-line bg-surface-soft text-xs font-medium text-muted flex items-center justify-between">
-                    <span className="font-sans tabular-nums text-xs">{user?.email || "Chưa có thông tin"}</span>
-                    <span className="text-xs text-muted">
-                      Tài khoản đã xác thực
-                    </span>
+                  <div className="block text-xs font-semibold text-ink mb-1.5">Email tài khoản</div>
+                  <div className="px-3.5 py-2.5 rounded-xl border border-line bg-surface-soft text-xs font-medium text-muted [overflow-wrap:anywhere]">
+                    <span>{user?.email || "Chưa có thông tin"}</span>
                   </div>
                 </div>
               </div>
@@ -409,8 +472,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                           name="theme-preference"
                           value={option.value}
                           checked={isSelected}
-                          onChange={() => void handleThemeChange(option.value)}
-                          disabled={settingsSaveStatus === "saving"}
+                          onChange={() => void onChangeTheme(option.value)}
                           className="mt-1 h-4 w-4 shrink-0"
                         />
 
@@ -430,6 +492,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       </label>
                     );
                   })}
+                </div>
+                <div role="status" className="text-sm text-muted">
+                  {savingTheme ? "Đang lưu giao diện…" : ""}
                 </div>
               </fieldset>
 
@@ -490,7 +555,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 >
                   {topicsSaveStatus === "success" && (
                     <p className="text-success">
-                      Đã ghi nhớ {selectedTopics.length} chủ đề.
+                      {selectedTopics.length === 0
+                        ? "Đã bỏ chọn tất cả chủ đề."
+                        : `Đã ghi nhớ ${selectedTopics.length} chủ đề.`}
                     </p>
                   )}
 
@@ -500,14 +567,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
                   {topicsSaveStatus === "error" && (
                     <p className="text-danger">
-                      Chưa đồng bộ được lựa chọn với máy chủ; bạn hãy thử lại.
+                      Chưa xác nhận được lựa chọn mới. Hãy kiểm tra kết nối và thử lại.
                     </p>
                   )}
                 </div>
 
                 <p className="mt-3 text-sm text-muted leading-relaxed">
-                  Sở thích được lưu theo tài khoản. Việc cá nhân hóa
-                  nội dung sẽ được bổ sung ở phase nội dung.
+                  Sở thích được lưu đồng bộ theo tài khoản để phục vụ gợi ý trải nghiệm phù hợp hơn.
                 </p>
               </fieldset>
             </Card>
@@ -529,7 +595,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   {
                     key: "emailNotifications" as const,
                     title: "Thông báo qua email",
-                    description: "Nhận lời nhắc và cập nhật quan trọng qua email.",
+                    description: "Lưu lựa chọn nhận cập nhật qua email cho tài khoản này.",
                   },
                   {
                     key: "pushNotifications" as const,
@@ -544,11 +610,23 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <span>
                       <span className="block text-sm font-semibold text-ink">{option.title}</span>
                       <span className="mt-1 block text-sm text-muted">{option.description}</span>
+                      <span id={`status-${option.key}`} role="status" aria-atomic="true" className="block text-sm">
+                        {channelStatus[option.key] === "saving" && "Đang lưu lựa chọn…"}
+                        {channelStatus[option.key] === "success" && (
+                          <span className="text-success">Đã lưu lựa chọn cho tài khoản.</span>
+                        )}
+                        {channelStatus[option.key] === "error" && (
+                          <span className="text-danger">Chưa xác nhận được thay đổi. Hãy kiểm tra kết nối và thử lại.</span>
+                        )}
+                      </span>
                     </span>
                     <input
                       type="checkbox"
+                      aria-label={option.title}
                       checked={userSettings[option.key]}
-                      disabled={settingsSaveStatus === "saving"}
+                      disabled={channelStatus[option.key] === "saving"}
+                      aria-busy={channelStatus[option.key] === "saving"}
+                      aria-describedby={`status-${option.key}`}
                       onChange={() => void handleNotificationChange(option.key)}
                       className="mt-1 h-5 w-5 shrink-0"
                     />
@@ -556,12 +634,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 ))}
               </div>
 
-              <div aria-live="polite" className="mt-3 text-sm">
-                {settingsSaveStatus === "saving" && <p className="text-muted">Đang lưu cài đặt...</p>}
-                {settingsSaveStatus === "success" && <p className="text-success">Đã đồng bộ cài đặt.</p>}
-                {settingsSaveStatus === "error" && <p className="text-danger">Chưa lưu được cài đặt; bạn hãy thử lại.</p>}
-              </div>
-              <PushNotificationSettings />
+              <PushNotificationSettings key={user?.email} enabled={userSettings.pushNotifications} />
             </Card>
 
             {/* Block 4: Dữ liệu trên thiết bị & Lưu trữ */}
@@ -574,16 +647,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 Minh bạch về dữ liệu tài khoản
               </h3>
               <p className="text-sm text-muted mb-5 leading-relaxed">
-                Lời gửi gắm, lịch sử xin xăm và nhật ký tâm trạng được lưu theo tài khoản để bạn xem lại; nội dung này không được gửi vào analytics. Nếu đồng ý bên dưới,
-                ứng dụng chỉ ghi nhận sự kiện sử dụng và mã chiến dịch đã chuẩn hóa để đo lường sản phẩm.
+                Lựa chọn đo lường chỉ áp dụng cho tài khoản này trên trình duyệt hiện tại. Bạn có thể tắt bất cứ lúc nào.
               </p>
 
               <label className="mb-5 flex items-start justify-between gap-4 rounded-xl border border-line bg-surface-soft p-4">
                 <span>
                   <span className="block text-sm font-semibold text-ink">Cho phép đo lường hoạt động sản phẩm</span>
                   <span className="mt-1 block text-sm text-muted">
-                    Khi đăng nhập, sự kiện được gắn với tài khoản để tính retention. Có thể tắt bất cứ lúc nào;
-                    không gửi ghi chú, nội dung tâm trạng, câu hỏi xin xăm, email hay tên.
+                    Khi bật, ứng dụng gắn loại hoạt động, mã đo lường và nguồn chiến dịch với tài khoản để thống kê lượt sử dụng. Nội dung nhật ký, lời ước và câu hỏi xin xăm không nằm trong sự kiện.
                   </span>
                 </span>
                 <input
@@ -592,14 +663,20 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   aria-label="Cho phép đo lường hoạt động sản phẩm"
                   onChange={(event) => {
                     const consented = event.target.checked;
-                    setProductAnalyticsConsent(consented);
-                    setAnalyticsConsent(consented);
+                    const saved = setProductAnalyticsConsent(consented);
+                    setAnalyticsError(saved ? "" : "Chưa lưu được lựa chọn. Đo lường đang tắt trong thẻ này. Hãy kiểm tra quyền lưu trữ và thử lại trước khi tải lại trang.");
+                    if (!saved) return;
                     if (consented) trackProductEvent("app_open");
                   }}
                   className="mt-1 h-5 w-5 shrink-0"
                 />
               </label>
 
+              {analyticsError && <p role="alert" className="mb-4 text-sm text-danger">{analyticsError}
+                <button type="button" className="ml-2 underline" onClick={() => {
+                  if (setProductAnalyticsConsent(false)) setAnalyticsError("");
+                }}>Thử lưu trạng thái tắt</button>
+              </p>}
               {clearDataError && !showClearConfirm && (
                 <p
                   role="alert"
@@ -614,7 +691,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <div className="p-3.5 rounded-panel bg-success-soft border border-success/25 text-success text-xs mb-4 flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-success shrink-0" />
                   <span>
-                    Đã xóa dữ liệu cá nhân trên máy chủ và bộ nhớ của tài khoản trên thiết bị này.
+                    Đã xóa nội dung cá nhân trên máy chủ và dọn dữ liệu liên quan trong trình duyệt này.
                   </span>
                 </div>
               )}
@@ -624,24 +701,49 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <Button
                   size="sm"
                   variant="outline"
+                  disabled={!user?.email}
                   onClick={() => {
                     setClearDataError("");
                     setDataClearedNotice(false);
+                    if (!user?.email) return;
+                    clearOwner.current = { generation: getSessionGeneration(), email: user.email };
+                    setAcknowledged(false);
                     setShowClearConfirm(true);
                   }}
                   className="w-full sm:w-auto text-xs rounded-xl border-danger/25 text-danger hover:bg-danger-soft gap-1.5"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Xóa nội dung đã lưu và ghi chú lịch</span>
+                  <span>{localOnly ? "Dọn tiếp bộ nhớ trình duyệt" : "Xóa nội dung cá nhân"}</span>
                 </Button>
+
+                {onDeleteAccount && user?.email && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setDeleteEmail("");
+                      setDeleteConfirmText("");
+                      setDeletePassword("");
+                      setDeleteAcknowledged(false);
+                      setDeleteAccountError("");
+                      setShowDeleteAccount(true);
+                    }}
+                    className="w-full sm:w-auto text-xs rounded-xl border-danger/40 text-danger hover:bg-danger-soft gap-1.5"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Xóa vĩnh viễn tài khoản</span>
+                  </Button>
+                )}
               </div>
             </Card>
+
+            {user && <AccountSecurity onComplete={onSecurityComplete} />}
 
             {/* Block 5: Đang đăng nhập dưới phiên */}
             <div className="p-5 rounded-panel bg-surface border border-line flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
               <div>
                 <div className="font-bold text-ink">
-                  Đang đăng nhập dưới phiên: {displayName}
+                  Đang đăng nhập dưới tên <span className="break-all">{displayName}</span>
                 </div>
                 <div className="text-xs text-muted mt-0.5">
                   Khi đăng xuất, dữ liệu cục bộ trên trình duyệt này vẫn được giữ trên thiết bị.
@@ -666,7 +768,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         {showClearConfirm && (
           <AppDialog
             labelledBy="clear-account-data-title"
-            onClose={() => setShowClearConfirm(false)}
+            onClose={closeClearDialog}
             className="max-w-md text-center"
           >
             <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-panel border border-danger/25 bg-danger-soft text-danger">
@@ -680,14 +782,33 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               id="clear-account-data-title"
               className="mb-2 font-display text-xl font-bold text-ink"
             >
-              Xóa nội dung đã lưu của tài khoản này?
+              {localOnly ? "Dọn bộ nhớ trên thiết bị này?" : "Xóa nội dung đã lưu của tài khoản này?"}
             </h3>
 
-            <p className="mb-6 text-sm leading-relaxed text-muted">
-              Xóa nhật ký, lời ước, lịch sử xăm, hồ sơ tưởng niệm, ghi chú lịch và luận giải của tài khoản trên máy chủ và thiết bị này.
-              Thao tác không thể hoàn tác.
-              Tài khoản đăng nhập, chứng từ thanh toán và dữ liệu của tài khoản khác được giữ lại.
-            </p>
+            <div className="mb-5 space-y-3 text-left text-sm leading-relaxed text-muted">
+              <p className="font-semibold text-ink [overflow-wrap:anywhere]">Tài khoản: {user?.email}</p>
+              {localOnly ? (
+                <p>Máy chủ đã xóa nội dung. Lần thử lại chỉ dọn dữ liệu của tài khoản này trong trình duyệt.</p>
+              ) : (
+                <>
+                  <p className="font-semibold text-danger">Bạn sẽ không thể khôi phục nội dung đã xóa.</p>
+                  <ul className="list-disc space-y-2 pl-5">
+                    <li>Nhật ký, cảm xúc, lời ước, mục yêu thích, lịch sử xin xăm, xin keo và luận giải.</li>
+                    <li>Hồ sơ tưởng niệm, gia phả bạn sở hữu, không gian thờ, lịch sử thắp hương, lời nhắc, thông báo và ghi chú lịch.</li>
+                    <li>Hồ sơ tử vi, phân tích nhân tướng, bản ghi tệp, dữ liệu đo lường, nhật ký tạo nội dung AI và mã đặt lại mật khẩu.</li>
+                  </ul>
+                  <p>Trình duyệt này cũng sẽ dọn dữ liệu liên quan, gồm ảnh đại diện đã lưu, và tắt đo lường cho tài khoản này.</p>
+                </>
+              )}
+              <p className="rounded-xl bg-surface-soft p-3">Bạn vẫn giữ tài khoản và chứng từ thanh toán.</p>
+              {!localOnly && (
+                <label className="flex min-h-11 items-start gap-3 font-medium text-ink">
+                  <input type="checkbox" className="mt-1 h-5 w-5 shrink-0" checked={acknowledged}
+                    disabled={clearing} onChange={event => setAcknowledged(event.target.checked)} />
+                  Tôi hiểu nội dung trên sẽ bị xóa và không thể khôi phục.
+                </label>
+              )}
+            </div>
 
             {clearDataError && (
               <p
@@ -698,14 +819,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </p>
             )}
 
-            <div className="flex items-center gap-3">
+            <div className="grid grid-cols-[2fr_3fr] gap-2">
               <Button
                 type="button"
                 autoFocus
                 variant="outline"
                 size="lg"
-                onClick={() => setShowClearConfirm(false)}
-                className="min-h-11 flex-1"
+                disabled={clearing}
+                onClick={closeClearDialog}
+                className="min-h-11 px-2 text-sm"
               >
                 Hủy bỏ
               </Button>
@@ -714,10 +836,128 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 type="button"
                 variant="default"
                 size="lg"
+                disabled={clearing || (!localOnly && !acknowledged)}
+                aria-busy={clearing}
                 onClick={handleConfirmClearData}
-                className="min-h-11 flex-1 bg-danger-action text-white hover:bg-danger-action-hover"
+                className="min-h-11 px-2 text-sm bg-danger-action text-white hover:bg-danger-action-hover"
               >
-                Xác nhận xóa
+                {clearing ? (localOnly ? "Đang dọn…" : "Đang xóa…") : localOnly ? "Dọn tiếp" : "Xác nhận xóa"}
+              </Button>
+            </div>
+          </AppDialog>
+        )}
+
+        {/* Modal: Xác nhận xóa vĩnh viễn tài khoản */}
+        {showDeleteAccount && (
+          <AppDialog
+            labelledBy="delete-account-title"
+            onClose={closeDeleteAccountDialog}
+            className="max-w-md"
+          >
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-panel border border-danger/30 bg-danger-soft text-danger">
+              <AlertTriangle className="h-6 w-6" aria-hidden="true" />
+            </div>
+
+            <h3
+              id="delete-account-title"
+              className="mb-2 text-center font-display text-xl font-bold text-ink"
+            >
+              Xóa vĩnh viễn tài khoản
+            </h3>
+
+            <p className="mb-4 text-sm leading-relaxed text-muted">
+              Hành động này không thể hoàn tác. Tài khoản <strong className="text-ink [overflow-wrap:anywhere]">{user?.email}</strong>, toàn bộ nội dung đã lưu, quyền hội viên và vật phẩm trong kho sẽ bị xóa vĩnh viễn.
+            </p>
+
+            <div className="space-y-3 text-sm">
+              <label className="block">
+                <span className="mb-1 block font-medium text-ink">Nhập lại email tài khoản</span>
+                <input
+                  type="email"
+                  value={deleteEmail}
+                  disabled={deletingAccount}
+                  onChange={(e) => setDeleteEmail(e.target.value)}
+                  placeholder={user?.email || "email@example.com"}
+                  className="min-h-11 w-full rounded-xl border border-line bg-surface px-3 py-2 text-ink"
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1 block font-medium text-ink">
+                  Gõ đúng <code className="font-mono font-semibold text-danger">XOA TAI KHOAN</code>
+                </span>
+                <input
+                  type="text"
+                  value={deleteConfirmText}
+                  disabled={deletingAccount}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="XOA TAI KHOAN"
+                  className="min-h-11 w-full rounded-xl border border-line bg-surface px-3 py-2 text-ink"
+                />
+              </label>
+
+              <label className="block">
+                <span className="mb-1 block font-medium text-ink">
+                  Mật khẩu hiện tại <span className="font-normal text-muted">(để trống nếu đăng nhập bằng Google)</span>
+                </span>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={deletePassword}
+                  disabled={deletingAccount}
+                  onChange={(e) => setDeletePassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="min-h-11 w-full rounded-xl border border-line bg-surface px-3 py-2 text-ink"
+                />
+              </label>
+
+              <label className="flex min-h-11 items-start gap-3 text-xs leading-relaxed text-ink">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-5 w-5 shrink-0"
+                  checked={deleteAcknowledged}
+                  disabled={deletingAccount}
+                  onChange={(e) => setDeleteAcknowledged(e.target.checked)}
+                />
+                <span>Tôi hiểu rõ tài khoản, dữ liệu cá nhân, gói hội viên và vật phẩm sẽ bị xóa vĩnh viễn và không thể khôi phục.</span>
+              </label>
+            </div>
+
+            {deleteAccountError && (
+              <p
+                role="alert"
+                className="mt-4 rounded-panel border border-danger/25 bg-danger-soft p-3 text-sm text-danger"
+              >
+                {deleteAccountError}
+              </p>
+            )}
+
+            <div className="mt-5 grid grid-cols-[2fr_3fr] gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="lg"
+                disabled={deletingAccount}
+                onClick={closeDeleteAccountDialog}
+                className="min-h-11 px-2 text-sm"
+              >
+                Hủy bỏ
+              </Button>
+              <Button
+                type="button"
+                variant="default"
+                size="lg"
+                disabled={
+                  deletingAccount ||
+                  !deleteAcknowledged ||
+                  deleteConfirmText.trim() !== "XOA TAI KHOAN" ||
+                  !deleteEmail.trim()
+                }
+                aria-busy={deletingAccount}
+                onClick={() => void handleConfirmDeleteAccount()}
+                className="min-h-11 px-2 text-sm bg-danger-action text-white hover:bg-danger-action-hover"
+              >
+                {deletingAccount ? "Đang xóa…" : "Xóa vĩnh viễn"}
               </Button>
             </div>
           </AppDialog>

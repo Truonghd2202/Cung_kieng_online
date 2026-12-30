@@ -20,13 +20,8 @@ import {
   ShieldCheck,
 } from "lucide-react";
 
-import {
-  MoodKey,
-  MOODS_LIST,
-  MOOD_CONTEXTS,
-  type MoodContextKey,
-} from "../data/demoSignals";
-import { isDemoMode } from "../data/demoMode";
+import { MOODS_LIST } from "../data/moodCatalog";
+import { MOOD_CONTEXTS, type MoodContextKey, type MoodKey } from "../data/moodTypes";
 import { Button } from "@/src/components/ui/button";
 import { Textarea } from "@/src/components/ui/textarea";
 import "../styles/MoodCheckInScreen.css";
@@ -98,7 +93,7 @@ const CONTEXT_ICONS: Record<string, React.ReactNode> = {
   work: <Briefcase className="w-4 h-4 text-accent" />,
   family: <Home className="w-4 h-4 text-accent" />,
   relationship: <Heart className="w-4 h-4 text-accent" />,
-  self: <UserCheck className="w-4 h-4 text-accent" />,
+  study: <UserCheck className="w-4 h-4 text-accent" />,
 };
 
 export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
@@ -114,6 +109,19 @@ export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
   onChangeContext,
 }) => {
   const [bellRinging, setBellRinging] = useState(false);
+  const journalLimit = 2000;
+  const [pasteWarning, setPasteWarning] = useState("");
+  const handleJournalPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const { value, selectionStart, selectionEnd } = event.currentTarget;
+    const available = journalLimit - value.length + selectionEnd - selectionStart;
+    const incoming = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+    if (incoming.length > available) {
+      event.preventDefault();
+      setPasteWarning("Đoạn văn quá dài nên chưa được dán. Hãy rút ngắn hoặc chọn phần văn bản cần thay thế.");
+    } else {
+      setPasteWarning("");
+    }
+  };
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
 
@@ -142,6 +150,38 @@ export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
     });
   };
 
+  const getOrCreateAudioCtx = (): AudioContext | null => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+        audioCtxRef.current = new AudioCtx();
+      }
+      if (audioCtxRef.current.state === "suspended") {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+      return audioCtxRef.current;
+    } catch {
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (audioElementRef.current) {
+        audioElementRef.current.pause();
+        audioElementRef.current = null;
+      }
+      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+    };
+  }, []);
+
   const playZenBellSound = () => {
     try {
       const audio = new Audio("/audio/meditation-bowl.mp3");
@@ -151,17 +191,8 @@ export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
       const playPromise = audio.play();
       if (playPromise !== undefined) {
         playPromise.catch(() => {
-          try {
-            const AudioCtx =
-              window.AudioContext ||
-              (window as unknown as { webkitAudioContext: typeof AudioContext })
-                .webkitAudioContext;
-            if (AudioCtx) {
-              const ctx = new AudioCtx();
-              audioCtxRef.current = ctx;
-              playSynthesizedBell(ctx, ctx.currentTime);
-            }
-          } catch {}
+          const ctx = getOrCreateAudioCtx();
+          if (ctx) playSynthesizedBell(ctx, ctx.currentTime);
         });
       }
     } catch {
@@ -275,7 +306,11 @@ export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
             </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-3.5">
+          <div
+            role="radiogroup"
+            aria-label="Chọn một cảm xúc của bạn"
+            className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-3.5"
+          >
             {MOODS_LIST.map((mood) => {
               const isSelected = selectedMood === mood.key;
 
@@ -283,7 +318,8 @@ export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
                 <button
                   key={mood.key}
                   type="button"
-                  aria-pressed={isSelected}
+                  role="radio"
+                  aria-checked={isSelected}
                   onClick={() => onSelectMood(mood.key)}
                   className={`mood-tile-card ${
                     isSelected ? "mood-tile-card--selected" : ""
@@ -395,9 +431,7 @@ export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
           </summary>
           <div className="mt-2.5 pt-2.5 border-t border-line/50 space-y-1.5 text-xs leading-relaxed text-muted">
             <p>
-              • {isDemoMode()
-                ? "Dữ liệu tâm tư chỉ lưu cục bộ trên trình duyệt cá nhân của bạn, hoàn toàn không gửi lên máy chủ bên ngoài."
-                : "Không gian an toàn, riêng tư. Mọi chia sẻ cảm xúc chỉ phục vụ mục đích chiêm nghiệm cá nhân của bạn."}
+              • {"Không gian an toàn, riêng tư. Mọi chia sẻ cảm xúc chỉ phục vụ mục đích chiêm nghiệm cá nhân của bạn."}
             </p>
             <p>
               • Lời gợi mở mang tính nuôi dưỡng tinh thần và nâng đỡ cảm xúc an lành, không thay thế tư vấn y khoa chuyên môn.
@@ -420,7 +454,7 @@ export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
               </span>
               <span className="block text-xs text-muted mt-0.5">
                 {journalText.trim()
-                  ? "Đã lưu lại vài dòng tâm sự của bạn"
+                  ? isSubmitting ? "Đang gửi gắm…" : "Bạn đã nhập lời tâm sự. Mở lại để chỉnh sửa."
                   : "Không bắt buộc. Đôi khi chỉ một vài dòng chữ cũng giúp lòng nhẹ hơn."}
               </span>
             </div>
@@ -442,22 +476,32 @@ export const MoodCheckInScreen: React.FC<MoodCheckInScreenProps> = ({
             <Textarea
               id="mood-journal"
               value={journalText}
-              onChange={(event) => onChangeJournal(event.target.value)}
+              onChange={(event) => {
+                setPasteWarning("");
+                onChangeJournal(event.target.value);
+              }}
+              onPaste={handleJournalPaste}
+              readOnly={isSubmitting}
               rows={4}
-              maxLength={2000}
+              maxLength={journalLimit}
               placeholder="Một chuyện vừa diễn ra, một điều làm bạn bận lòng, hoặc đơn giản là một dòng thở phào..."
-              aria-describedby="mood-journal-note"
-              className="resize-y bg-surface-soft/60 border-line focus:border-accent text-sm leading-relaxed rounded-xl shadow-inner"
+              aria-describedby="mood-journal-note mood-journal-count"
+              className="resize-y bg-surface-soft/60 border-line focus:border-accent text-base leading-relaxed rounded-xl shadow-inner"
             />
 
-            <div className="flex items-center justify-between text-xs text-muted mt-2">
-              <p id="mood-journal-note" className="text-muted/80 leading-relaxed text-[11px]">
+            <div className="mt-2 flex flex-wrap items-start justify-between gap-2 text-xs text-muted">
+              <p id="mood-journal-note" className="min-w-0 flex-[1_1_14rem] leading-relaxed">
                 {isLoggedIn
-                  ? "Cuốn sổ tay riêng tư của bạn. Bạn có thể xem lại những dòng này trong trang cá nhân."
-                  : "Ghi chép được giữ riêng tư trên thiết bị này như một cuốn nhật ký cá nhân."}
+                  ? "Khi bạn chọn “Đón nhận thông điệp”, lời tâm sự sẽ được gửi cùng cảm xúc của bạn."
+                  : "Bạn đang dùng chế độ khách. Hãy sao chép lời tâm sự trước khi rời trang nếu muốn giữ lại."}
               </p>
-              <span className="shrink-0 text-[11px] tabular-nums">{journalText.length}/2000 ký tự</span>
+              <span id="mood-journal-count" className="shrink-0 tabular-nums">
+                {journalText.length}/{journalLimit} ký tự
+              </span>
             </div>
+            <p role="status" className="text-sm text-danger">
+              {pasteWarning || (journalText.length >= journalLimit ? "Đã đạt giới hạn 2.000 ký tự." : "")}
+            </p>
           </div>
         </details>
 

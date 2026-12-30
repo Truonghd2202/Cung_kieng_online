@@ -1,3 +1,4 @@
+const { isPreviousRound } = require("../services/review-round");
 const prisma = require("../config/prisma");
 const { hasCompleteXamContent, isOriginalXamMetadata, markOriginalXamApproved } = require("../../../shared/xin-xam-publication.mjs");
 const { hasUsableChecklist, isGroupAuthoredRitual, ritualApprovalIssue } = require("../services/ritual-publication");
@@ -18,7 +19,13 @@ function contentWhere(model, q, status) {
   const searches = {
     culture_articles: [{ title: { contains: q, mode: "insensitive" } }, { slug: { contains: q, mode: "insensitive" } }],
     calendar_events: [{ title: { contains: q, mode: "insensitive" } }, { category: { contains: q, mode: "insensitive" } }],
-    xin_xam: [{ name: { contains: q, mode: "insensitive" } }, { xam_type: { contains: q, mode: "insensitive" } }, ...(Number.isInteger(Number(q)) ? [{ stick_number: Number(q) }] : [])],
+    xin_xam: [
+      { name: { contains: q, mode: "insensitive" } },
+      { xam_type: { contains: q, mode: "insensitive" } },
+      ...(/^\d+$/.test(q) && Number.isSafeInteger(Number(q)) && Number(q) >= 1 && Number(q) <= 2147483647
+        ? [{ stick_number: Number(q) }]
+        : []),
+    ],
     rituals: [{ title: { contains: q, mode: "insensitive" } }, { slug: { contains: q, mode: "insensitive" } }],
     prayers: [{ title: { contains: q, mode: "insensitive" } }, { source: { contains: q, mode: "insensitive" } }],
   }[model];
@@ -74,7 +81,7 @@ async function listContent(model, { q, page, status }, orderBy, select, actorId 
       reviewerName: edit.users?.full_name || "Quản trị viên",
       createdAt: edit.created_at,
       feedbackKind: edit.action === "CONTENT_APPROVAL_REVOKED" ? "approval-revoked" : "changes-requested",
-      isPreviousRound: edits.some((later) => later.target_id === edit.target_id && ["CONTENT_CREATED", "CONTENT_EDITED"].includes(later.action) && later.created_at > edit.created_at),
+      isPreviousRound: isPreviousRound(edits, edit),
     });
   }
   return pageResult(items.map((item) => {
@@ -83,23 +90,74 @@ async function listContent(model, { q, page, status }, orderBy, select, actorId 
   }), total, page, stats);
 }
 
-async function getEditorialContext(model, id) {
-  const logs = await prisma.admin_audit_logs.findMany({
+// Keep the newest event for each consumer of baseline() and isPreviousRound().
+async function prayerDraftEvents(id) {
+  const events = await prisma.$queryRaw`
+    WITH history AS MATERIALIZED (
+      SELECT id, action, details, created_at, actor_id
+      FROM admin_audit_logs
+      WHERE target_type = 'prayers' AND target_id = ${id}::uuid
+        AND action IN ('CONTENT_CREATED','CONTENT_EDITED','CONTENT_CHANGES_REQUESTED','CONTENT_APPROVAL_REVOKED')
+    ), relevant AS (
+      (SELECT id FROM history WHERE action IN ('CONTENT_CREATED','CONTENT_EDITED')
+       ORDER BY created_at DESC, id DESC LIMIT 1)
+      UNION
+      (SELECT id FROM history WHERE action IN ('CONTENT_CHANGES_REQUESTED','CONTENT_APPROVAL_REVOKED')
+       ORDER BY created_at DESC, id DESC LIMIT 1)
+      UNION
+      (SELECT id FROM history WHERE action IN ('CONTENT_CREATED','CONTENT_EDITED')
+       AND details->>'editorialStatus' = 'IN_REVIEW' ORDER BY created_at DESC, id DESC LIMIT 1)
+      UNION
+      (SELECT id FROM history WHERE action = 'CONTENT_EDITED'
+       AND COALESCE(details->>'returnedPrayerHash','') <> '' ORDER BY created_at DESC, id DESC LIMIT 1)
+    )
+    SELECT h.action, h.details, h.created_at, u.full_name
+    FROM relevant r JOIN history h ON r.id = h.id LEFT JOIN users u ON u.id = h.actor_id
+    ORDER BY h.created_at DESC, h.id DESC
+  `;
+  return events.map(({ full_name, ...event }) => ({ ...event, users: { full_name } }));
+}
+
+async function getEditorialContext(model, id, prayer = null) {
+  const logs = model === "prayers" && prayer?.editorial_status === "DRAFT"
+    ? await prayerDraftEvents(id)
+    : await prisma.admin_audit_logs.findMany({
     where: { target_type: model, target_id: id, action: { in: ["CONTENT_CREATED", "CONTENT_EDITED", "CONTENT_CHANGES_REQUESTED", "CONTENT_APPROVAL_REVOKED"] } },
     orderBy: { created_at: "desc" },
     select: { action: true, details: true, created_at: true, users: { select: { full_name: true } } },
   });
   const submission = logs.find((log) => ["CONTENT_CREATED", "CONTENT_EDITED"].includes(log.action));
   const request = logs.find((log) => ["CONTENT_CHANGES_REQUESTED", "CONTENT_APPROVAL_REVOKED"].includes(log.action));
+  const extra = {};
+  const revisionBase = model === "prayers" && prayer?.editorial_status === "DRAFT"
+    ? require("../services/prayer-resubmission").baseline(logs, prayer) : null;
+  if (model === "prayers" && prayer?.editorial_status === "IN_REVIEW") {
+    const details = submission?.details;
+    const current = details?.editorialStatus === "IN_REVIEW" &&
+      (!details.version || new Date(details.version).getTime() === new Date(prayer.updated_at).getTime());
+    const ritual = prayer.ritual_id ? await prisma.rituals.findUnique({
+      where: { id: prayer.ritual_id },
+      select: { title: true, editorial_status: true, active: true, verified: true },
+    }) : null;
+    extra.prayer_submission = {
+      revisionMode: current ? details.revisionMode || null : null,
+      sender: current ? submission.users?.full_name || null : null,
+      sentAt: current ? submission.created_at : null,
+      note: current && typeof details.reviewNote === "string" ? details.reviewNote.trim() || null : null,
+      ritual,
+    };
+  }
   return {
+    ...extra,
     submitted_by: submission?.users?.full_name || null,
     editor_feedback: request?.details?.reviewNote || null,
     editor_feedback_meta: request ? {
+      ...(revisionBase ? {revisionBase} : {}),
       note: request.details?.reviewNote || "",
       reviewerName: request.users?.full_name || "Quản trị viên",
       createdAt: request.created_at,
       feedbackKind: request.action === "CONTENT_APPROVAL_REVOKED" ? "approval-revoked" : "changes-requested",
-      isPreviousRound: Boolean(submission && submission.created_at > request.created_at),
+      isPreviousRound: isPreviousRound(logs, request),
     } : null,
   };
 }
@@ -122,7 +180,7 @@ async function getOverview() {
   return { analytics, content: { activeArticles: articleCount, articlesAwaitingReview: unverifiedArticles, activeCalendarEvents: calendarCount, calendarEventsAwaitingReview: unverifiedCalendar, activeXamLots: xamCount, xamLotsAwaitingReview: unverifiedXam, activeRituals: ritualCount, ritualsAwaitingReview: unverifiedRituals, activePrayers: prayerCount, prayersAwaitingReview: unverifiedPrayers }, membershipInterestCount };
 }
 
-function listArticles(params, actorId) { return listContent("culture_articles", params, [{ editorial_status: "asc" }, { updated_at: "desc" }], { id: true, slug: true, title: true, category: true, region: true, source: true, content: true, verified: true, active: true, editorial_status: true, updated_at: true }, actorId); }
+function listArticles(params, actorId) { return listContent("culture_articles", params, [{ editorial_status: "asc" }, { updated_at: "desc" }], { id: true, slug: true, title: true, category: true, region: true, image_url: true, source: true, content: true, verified: true, active: true, editorial_status: true, updated_at: true }, actorId); }
 
 function listCalendarEvents(params, actorId) { return listContent("calendar_events", params, [{ editorial_status: "asc" }, { month: "asc" }, { day: "asc" }], { id: true, title: true, description: true, calendar: true, day: true, month: true, region: true, category: true, source: true, verified: true, active: true, editorial_status: true, updated_at: true }, actorId); }
 
@@ -130,7 +188,7 @@ function listXamLots(params, actorId) { return listContent("xin_xam", params, [{
 
 function listRituals(params, actorId) { return listContent("rituals", params, [{ editorial_status: "asc" }, { updated_at: "desc" }], { id: true, slug: true, title: true, category: true, occasion: true, region: true, image_url: true, source: true, content_provenance: true, checklists: true, verified: true, active: true, editorial_status: true, updated_at: true }, actorId); }
 
-function listPrayers(params, actorId) { return listContent("prayers", params, [{ editorial_status: "asc" }, { updated_at: "desc" }], { id: true, title: true, ritual_id: true, region: true, source: true, language_style: true, verified: true, active: true, editorial_status: true, updated_at: true }, actorId); }
+function listPrayers(params, actorId) { return listContent("prayers", params, [{ editorial_status: "asc" }, { updated_at: "desc" }], { id: true, title: true, ritual_id: true, region: true, source: true, editorial_metadata: true, language_style: true, verified: true, active: true, editorial_status: true, updated_at: true }, actorId); }
 
 async function listMembershipInterests({ q, page }) {
   const where = q ? { email: { contains: q, mode: "insensitive" } } : {};
@@ -147,6 +205,18 @@ async function listAuditLogs({ page }) {
     prisma.admin_audit_logs.count(),
   ]);
   return pageResult(items, total, page);
+}
+
+function validPrayerApprovalSource(value) {
+  if (typeof value !== "string") return false;
+  const url = value.trim();
+  if (!/^https:\/\/[^/?#\\\s]/i.test(url) || /[\s\\]/u.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 async function updateReview({ model, id, actorId, patch, expectedUpdatedAt, reviewNote, rightsConfirmed, imageRightsConfirmed, source, sourceLocator, usageRights }) {
@@ -185,6 +255,7 @@ async function updateReview({ model, id, actorId, patch, expectedUpdatedAt, revi
       const issue = ritualApprovalIssue(before, { source: effectiveSource, sourceLocator, usageRights, imageRightsConfirmed });
       if (issue) return { [issue]: true };
     }
+    if (model === "prayers" && patch.verified === true && !validPrayerApprovalSource(effectiveSource)) return { sourceInvalid: true };
     if (model === "prayers" && patch.verified === true && (!inputSourceLocator(sourceLocator) || !["confirmed", "public-domain"].includes(usageRights))) return { provenanceRequired: true };
     if (model === "prayers" && (patch.verified === true || patch.active === true)) {
       if (!before.ritual_id) return { ritualRequired: true };
@@ -198,7 +269,7 @@ async function updateReview({ model, id, actorId, patch, expectedUpdatedAt, revi
       && (patch.verified === true || (patch.active === true && patch.verified !== false));
     if (willPublishRitual && !hasUsableChecklist(before.checklists)) return { checklistRequired: true };
     if (model === "xin_xam" && patch.verified === true && !hasCompleteXamContent({
-      source: before.source,
+      source: effectiveSource,
       poem: before.poem,
       interpretations: [before.meaning, before.advice],
       editorial_metadata: before.editorial_metadata,
@@ -207,7 +278,7 @@ async function updateReview({ model, id, actorId, patch, expectedUpdatedAt, revi
     if (patch.verified === true && originalXam) data.editorial_metadata = markOriginalXamApproved(before.editorial_metadata);
     // Revoking approval always removes the record from public delivery.
     if (patch.verified === false) data.active = false;
-    if (source !== undefined) data.source = source.trim();
+    if (source !== undefined && patch.verified === true) data.source = source.trim();
     Object.assign(data, nextWorkflow);
     if (model === "culture_articles") {
       if (patch.verified === true) {
@@ -301,9 +372,16 @@ async function publishOriginalXamCatalog({ actorId, reviewNote }) {
     if (cards.some((card) => approvedHashes.get(card.id) !== editorialContentHash(card))) return { approvalVersionMismatch: true };
 
     for (const card of cards) {
+      const versionStart = card.updated_at;
       const changed = await tx.xin_xam.updateMany({
-        where: { id: card.id, updated_at: card.updated_at, editorial_status: "APPROVED", verified: true, active: false },
-        data: { active: true, editorial_status: "PUBLISHED", updated_at: new Date(Math.max(Date.now(), card.updated_at.getTime() + 1)) },
+        where: {
+          id: card.id,
+          updated_at: { gte: versionStart, lt: new Date(versionStart.getTime() + 1) },
+          editorial_status: "APPROVED",
+          verified: true,
+          active: false,
+        },
+        data: { active: true, editorial_status: "PUBLISHED", updated_at: new Date(Math.max(Date.now(), versionStart.getTime() + 1)) },
       });
       if (changed.count !== 1) {
         const conflict = new Error("XAM_PUBLICATION_VERSION_CONFLICT");
@@ -319,7 +397,7 @@ async function publishOriginalXamCatalog({ actorId, reviewNote }) {
       details: { systemId: ORIGINAL_XAM_SYSTEM_ID, datasetVersion: "1.0.1-draft", recordCount: cards.length, reviewNote },
     } });
     return { published: true, systemId: ORIGINAL_XAM_SYSTEM_ID, datasetVersion: "1.0.1-draft", count: cards.length };
-    });
+    }, { timeout: 30_000 });
   } catch (error) {
     if (error?.code === "XAM_PUBLICATION_VERSION_CONFLICT") return { versionConflict: true };
     throw error;

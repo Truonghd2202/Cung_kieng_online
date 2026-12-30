@@ -1,18 +1,34 @@
-import { apiRequest } from "../lib/api";
-export async function enableDevicePush() {
-  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) throw new Error("Trình duyệt chưa hỗ trợ Web Push. Trên iPhone, hãy thêm ứng dụng vào màn hình chính trước.");
-  if (await Notification.requestPermission() !== "granted") throw new Error("Bạn chưa cấp quyền thông báo cho thiết bị này.");
-  const { publicKey } = await apiRequest<{ publicKey: string | null }>("/push/key");
+import { apiRequest, getSessionGeneration, isSessionCurrent } from "../lib/api";
+
+export async function loadPushKey() {
+  const generation = getSessionGeneration();
+  const { publicKey, delivery } = await apiRequest<{ publicKey: string | null; delivery?: {lunar:boolean; memorial:boolean; push:boolean} }>("/push/key");
+  return { publicKey, generation, delivery };
+}
+
+function checkSession(generation: number) {
+  if (!isSessionCurrent(generation)) throw new Error("Phiên đã thay đổi. Hãy mở lại Cài đặt.");
+}
+
+export async function enableDevicePush({ publicKey, generation }: Awaited<ReturnType<typeof loadPushKey>>) {
+  checkSession(generation);
   if (!publicKey) throw new Error("Máy chủ chưa cấu hình thông báo đẩy.");
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) throw new Error("Trình duyệt chưa hỗ trợ Web Push trên thiết bị này.");
+  if (await Notification.requestPermission() !== "granted") throw new Error("Bạn chưa cấp quyền thông báo cho thiết bị này.");
+  checkSession(generation);
   await navigator.serviceWorker.register("/service-worker.js");
   const registration = await navigator.serviceWorker.ready;
   const padded = publicKey.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(publicKey.length / 4) * 4, "=");
   const applicationServerKey = Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
+  checkSession(generation);
   const existing = await registration.pushManager.getSubscription();
+  checkSession(generation);
   const subscription = existing ?? await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+  checkSession(generation);
   await apiRequest("/push/subscriptions", { method: "POST", body: JSON.stringify(subscription.toJSON()) });
 }
 export async function disableDevicePush() {
+  const generation = getSessionGeneration();
   if (
     !("serviceWorker" in navigator) ||
     !("PushManager" in window)
@@ -28,6 +44,7 @@ export async function disableDevicePush() {
 
   if (!subscription) return;
 
+  checkSession(generation);
   // Chờ BE xác nhận xóa trước.
   // Nếu mất mạng, báo lỗi để người dùng biết chưa hoàn tất.
   await apiRequest("/push/subscriptions", {
@@ -37,6 +54,7 @@ export async function disableDevicePush() {
     }),
   });
 
+  checkSession(generation);
   const unsubscribed = await subscription.unsubscribe();
 
   if (!unsubscribed) {
@@ -51,7 +69,7 @@ export async function disableDevicePush() {
   }
 }
 
-export async function detachDevicePushForLogout():
+export async function detachDevicePushForLogout(localOnly = false):
   Promise<boolean> {
   if (!("serviceWorker" in navigator)) {
     return true;
@@ -59,7 +77,7 @@ export async function detachDevicePushForLogout():
 
   // Thử xóa đăng ký trên BE khi còn phiên đăng nhập.
   try {
-    await disableDevicePush();
+    if (!localOnly) await disableDevicePush();
   } catch {
     // Dù BE chưa xác nhận, vẫn thử ngừng nhận trên thiết bị.
   }

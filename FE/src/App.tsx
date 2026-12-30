@@ -1,31 +1,34 @@
+import { guestRequest, confirmGuestDraw, guestFailure } from "./lib/guestXam";
+import { mergeSavedDraw, saveDrawOnce } from "./lib/xamSave";
+import { createMoodSaveGuard, matchesMoodReceipt, saveIdentity } from "./lib/moodSave";
+import { createMoodTurn } from "./lib/moodTurn";
 import {
   lazy,
   Suspense,
+  useMemo,
   useCallback,
+  useLayoutEffect,
   useEffect,
   useRef,
   useState,
   type SetStateAction,
 } from "react";
+import { bindAnalyticsAccount, setProductAnalyticsConsent } from "./data/productAnalytics";
 import { readPrivateJson, writePrivateJson } from "./lib/privateStorage";
-import { DEMO_MODE_LABEL, exitDemoMode, isDemoMode } from "./data/demoMode";
-import { ensureDemoSeeded } from "./data/demoSeed";
-import {
-  clearDemoValues,
-  readDemoValue,
-  writeDemoValue,
-} from "./data/demoStorage";
-import { apiRequest, ApiError } from "./lib/api";
+import { useLunarSync } from "./hooks/useLunarSync";
+import { apiRequest, ApiError, beginSessionTransition, getSessionGeneration, isSessionCurrent, setAccessToken } from "./lib/api";
+import { createPreferenceClock, type NotificationKey } from "./lib/preferenceClock";
 import { clearPersonalStorage } from "./lib/clearPersonalStorage";
 import { getMoodContentUnavailableMessage } from "./data/moodAvailability";
 import { AppHeader, NavScreen } from "./components/AppHeader";
 import { AppSectionSidebar } from "./components/AppSectionSidebar";
 import { AppFooter } from "./components/AppFooter";
 import { ScreenFocus } from "./components/ScreenFocus";
+import { NetworkStatusBanner } from "./components/NetworkStatusBanner";
+import { PageSkeleton } from "./components/PageSkeleton";
 import { SavedSignalDialog } from "./components/SavedSignalDialog";
 import { toast, ToastContainer } from "./components/ui/Toast";
 import { LogoutConfirmDialog } from "./components/LogoutConfirmDialog";
-import { DemoPremiumPurchaseDialogHost } from "./components/DemoPremiumPurchaseDialog";
 import { useTheme } from "./hooks/useTheme";
 import type { CultureRegionSlug } from "./screens/CulturalMapScreen";
 import type { RegionalExperienceKind } from "./screens/RegionalExperienceScreen";
@@ -36,13 +39,7 @@ import type {
   SavedXinXamItem,
   SavedWishItem,
 } from "./screens/AccountScreen";
-import {
-  MoodKey,
-  getSignalById,
-  getDefaultSignalForMood,
-  type MoodContextKey,
-  type SignalData,
-} from "./data/demoSignals";
+import type { MoodContextKey, MoodKey, SignalData } from "./data/moodTypes";
 import {
   applyMoodTurnOutcome,
   isConfirmedActionUpdate,
@@ -60,12 +57,12 @@ import {
 } from "lucide-react";
 import {
   loadStoredUser,
-  logoutAccount,
+  logoutAccount, clearStoredUser,
   restoreSession,
   saveStoredProfile,
 } from "./data/authService";
 import {
-  CALENDAR_NOTES_CHANGED_EVENT,
+  mergeCalendarNotes,
   getCalendarNotesStorageKey,
   getReliableLunarDate,
   loadCalendarPersonalNotes,
@@ -276,6 +273,7 @@ const AboutScreen = lazy(() =>
 export type SavedEntry = SavedSignalItem;
 
 export interface UserProfile {
+  id?: string;
   name: string;
   email: string;
   role?: string;
@@ -377,6 +375,33 @@ const isSavedWishItem = (value: unknown): value is SavedWishItem => {
     hasValidOptionalFields(value)
   );
 };
+
+async function refreshCalendarNotes(email: string, active = () => true) {
+  if (!email?.trim()) return;
+  const generation = getSessionGeneration();
+  try {
+    const key = getCalendarNotesStorageKey(email);
+    const before = localStorage.getItem(key);
+    const rows = await loadCalendarNotes();
+    if (!active() || !isSessionCurrent(generation) ||
+        !Array.isArray(rows) ||
+        localStorage.getItem(key) !== before) return;
+    const merged = mergeCalendarNotes(rows, loadCalendarPersonalNotes(email));
+    if (!saveCalendarPersonalNotes(email, merged)) {
+      console.warn("Không thể cập nhật bộ nhớ lịch.");
+    }
+  } catch {
+    console.warn("Chưa tải được ghi chú lịch.");
+  }
+}
+
+function confirmedWish(value: unknown, id: string, content: string, category: string): SavedWishItem {
+  if (!isSavedWishItem(value) || value.id !== id || value.content !== content.trim() ||
+      value.category !== category.trim()) {
+    throw new Error("Máy chủ chưa xác nhận đúng lời gửi gắm. Hãy kiểm tra Góc của tôi.");
+  }
+  return value;
+}
 
 const parseUserCornerData = (value: unknown): UserCornerData => {
   const empty: UserCornerData = {
@@ -508,6 +533,26 @@ const readActionDone = (
   }
 };
 
+function confirmedTopics(value: unknown, requested?: string[]): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const topics = sanitizeCulturalTopics(value);
+  if (topics.length !== value.length) return null;
+  if (requested && (topics.length !== requested.length ||
+      !requested.every(id => topics.includes(id)))) return null;
+  return topics;
+}
+
+function cacheConfirmedTopics(email: string, topics: string[]) {
+  try {
+    localStorage.setItem(
+      getAccountScopedKey("tltl-selected-topics", email),
+      JSON.stringify(topics),
+    );
+  } catch {
+    // Keep the server-confirmed selection in memory when storage is blocked.
+  }
+}
+
 export const loadUserSessionState = (
   user: UserProfile | null,
   todayStr: string,
@@ -551,7 +596,7 @@ export const loadUserSessionState = (
     // Giữ lựa chọn mặc định nếu dữ liệu không đọc được.
   }
 
-  let signalId = getDefaultSignalForMood(mood).id;
+  let signalId = "";
   try {
     const storedSigId = localStorage.getItem(signalKey);
     if (storedSigId) signalId = storedSigId;
@@ -570,7 +615,7 @@ export const loadUserSessionState = (
 
 export type PendingSave =
   | { type: "signal"; item: SavedSignalItem & { idempotencyKey: string } }
-  | { type: "xam"; item: SavedXinXamItem }
+  | { type: "xam"; item: SavedXinXamItem; topic: string }
   | { type: "wish"; item: SavedWishItem };
 
 const isSameSavedReflection = (
@@ -611,71 +656,27 @@ export default function App() {
   const initialUser = loadStoredUser();
   const initialSession = loadUserSessionState(initialUser, todayDateString);
 
-  // Helper to resolve initial screen from URL safely with prerequisite checks
   const getInitialScreen = (): NavScreen => {
     const searchParams = new URLSearchParams(window.location.search);
-    if (
-      searchParams.get("login") === "true" ||
-      searchParams.get("screen") === "login"
-    ) {
+    if (searchParams.get("login") === "true" || searchParams.get("screen") === "login") {
       return "login";
-    }
-    const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
-    if (["account", "settings"].includes(path) && !initialUser) {
-      return "login";
-    }
-    if (path === "loading") {
-      return initialSession.checkedIn ? "today" : "mood";
     }
 
-    if (path === "saved") {
-      return "today";
-    }
-    if (path === "guest") {
-      return "today";
-    }
-    if (
-      [
-        "today",
-        "mood",
-        "result",
-        "account",
-        "culture",
-        "culture-detail",
-        "culture-map",
-        "region-culture",
-        "chau-van",
-        "sea-prayer",
-        "southern-culture",
-        "mood-journey",
-        "notifications",
-        "rituals",
-        "ritual-detail",
-        "calendar",
-        "calendar-detail",
-        "experience",
-        "sanctuary",
-        "ancestor-altar",
-        "xinxam",
-        "wish",
-        "zen",
-        "gratitude",
-        "login",
-        "register",
-        "forgot",
-        "reset-password",
-        "xinkeo",
-        "good-days",
-        "horoscope",
-        "astrology",
-        "membership",
-        "about",
-        "settings",
-      ].includes(path)
-    ) {
-      return path as NavScreen;
-    }
-    return "today";
+    const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
+    if (["account", "settings"].includes(path) && !initialUser) return "login";
+    if (path === "loading") return initialSession.checkedIn ? "today" : "mood";
+    if (path === "saved" || path === "guest") return "today";
+
+    const validScreens: NavScreen[] = [
+      "today", "mood", "result", "account", "culture", "culture-detail",
+      "culture-map", "region-culture", "chau-van", "sea-prayer",
+      "southern-culture", "mood-journey", "notifications", "rituals",
+      "ritual-detail", "calendar", "calendar-detail", "experience",
+      "sanctuary", "ancestor-altar", "xinxam", "wish", "zen", "gratitude",
+      "login", "register", "forgot", "reset-password", "xinkeo", "good-days",
+      "horoscope", "astrology", "membership", "about", "settings",
+    ];
+    return validScreens.includes(path as NavScreen) ? path as NavScreen : "today";
   };
 
   // Check URL signalId first
@@ -685,9 +686,6 @@ export default function App() {
   const initialUrlSavedId = new URLSearchParams(window.location.search).get(
     "savedId",
   );
-  const initialUrlSignal = initialUrlSignalId
-    ? getSignalById(initialUrlSignalId)
-    : null;
 
   // Check URL articleId for CultureDetail
   const initialUrlArticleId =
@@ -721,18 +719,29 @@ export default function App() {
   });
   const [selectedCalendarEventId, setSelectedCalendarEventId] =
     useState<string>(initialUrlCalendarEventId);
-  const [journalText, setJournalText] = useState("");
+  const [journalText, updateJournalText] = useState("");
+  const [journalRevision, setJournalRevision] = useState<symbol | null>(null);
+  const setJournalText = useCallback((value: string) => {
+    updateJournalText(value);
+    setJournalRevision(value.trim() ? Symbol() : null);
+  }, []);
+  const confirmJournal = () => {
+    setJournalRevision(latest => latest === journalRevision ? null : latest);
+  };
+  const hasJournalDraft = journalRevision !== null;
+  useEffect(() => {
+    if (!hasJournalDraft) return;
+    const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warnBeforeLeaving);
+    return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
+  }, [hasJournalDraft]);
   const { dark, themePreference, setThemePreference } = useTheme();
 
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
-  const [demoProfileName, setDemoProfileName] = useState(() =>
-    readDemoValue("profile-name", "An Nhiên"),
-  );
-  const displayUser =
-    currentUser ??
-    (isDemoMode()
-      ? { name: demoProfileName, email: "demo@tinlamtamlinh.local" }
-      : null);
+  const displayUser = currentUser;
 
   const cornerAccountScopeRef = useRef({
     email: currentUser?.email ?? null,
@@ -750,94 +759,183 @@ export default function App() {
 
   const cornerDeleteLocksRef = useRef(new Set<string>());
   const [sessionResolved, setSessionResolved] = useState(false);
-  const [userSettings, setUserSettings] = useState<UserSettings>(() =>
-    readDemoValue("user-settings", DEFAULT_USER_SETTINGS),
-  );
+  useLayoutEffect(() => {
+    bindAnalyticsAccount(sessionResolved ? currentUser?.id : undefined);
+    return () => bindAnalyticsAccount();
+  }, [sessionResolved, currentUser?.id]);
+  const [restoreFailed, setRestoreFailed] = useState(false);
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const retryRestore = useCallback(() => {
+    setRestoreFailed(false);
+    setRestoreAttempt(n => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!restoreFailed) return;
+    window.addEventListener("online", retryRestore, { once: true });
+    return () => window.removeEventListener("online", retryRestore);
+  }, [restoreFailed, retryRestore]);
+  const lunarSync = useLunarSync(sessionResolved ? currentUser?.id : undefined,
+    sessionResolved ? currentUser?.email : undefined);
+  const [preferenceClock] = useState(() => createPreferenceClock(getSessionGeneration));
+  const [userSettings, setUserSettings] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
   const [pendingSave, setPendingSave] = useState<PendingSave | null>(null);
+  const wishOwner = cornerAccountScopeRef.current.version;
+  const regionalDrafts = useMemo(() =>
+    new Map<string, { text: string; prayer: string }>(), [wishOwner]);
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (!regionalDrafts.size) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [regionalDrafts]);
+  const [ancestorDraft, setAncestorDraft] = useState<{
+    owner: number; text: string; codes: string[]; requestId?: string;
+  } | null>(null);
+  const tributeDraft = ancestorDraft?.owner === wishOwner ? ancestorDraft : null;
+  const tributeFlight = useRef<{
+    owner: number; generation: number; id: string; promise: Promise<boolean>;
+  } | null>(null);
+  const activeTribute = tributeFlight.current;
+  const pendingTributeSave = activeTribute && activeTribute.owner === wishOwner &&
+    isSessionCurrent(activeTribute.generation) && activeTribute.id === tributeDraft?.requestId
+    ? activeTribute.promise : undefined;
+  const pendingTribute = pendingSave?.type === "wish" && pendingSave.item.category === "Tri ân gia tiên"
+    ? pendingSave.item : null;
+  const pendingGratitude = pendingSave?.type === "wish" && pendingSave.item.category === "Tri ân & Tưởng niệm"
+    ? pendingSave.item : null;
+  useLayoutEffect(() => {
+    setAncestorDraft(old => old?.owner === wishOwner ? old : null);
+  }, [wishOwner]);
+  const hasTributeDraft = Boolean(tributeDraft?.text.trim() || pendingTribute);
+  useEffect(() => {
+    if (!hasTributeDraft) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasTributeDraft]);
+  const rememberTribute = useCallback((text: string | null, codes: string[], requestId?: string) => {
+    if (cornerAccountScopeRef.current.version !== wishOwner) return;
+    setAncestorDraft(text?.trim() ? { owner: wishOwner, text, codes, requestId } : null);
+    setPendingSave(old => old?.type === "wish" && old.item.category === "Tri ân gia tiên" ? null : old);
+  }, [wishOwner]);
+  const wishDraft = useRef<{
+    owner: number; text: string; topic: WishTopic; mode: "journal" | "ephemeral"; requestId?: string;
+  } | null>(null);
+  const wishFlight = useRef<{ owner: number; id: string; promise: Promise<boolean> } | null>(null);
+  const resumedWish = wishDraft.current?.owner === wishOwner ? wishDraft.current : null;
+  const gratitudeDraft = useRef<{
+    owner: number; text: string; saveMode: boolean; requestId?: string;
+  } | null>(null);
+  const gratitudeFlight = useRef<{ owner: number; id: string; promise: Promise<boolean> } | null>(null);
+  const resumedGratitude = gratitudeDraft.current?.owner === wishOwner ? gratitudeDraft.current : null;
+  useLayoutEffect(() => {
+    if (wishDraft.current?.owner !== wishOwner) wishDraft.current = null;
+    if (wishFlight.current?.owner !== wishOwner) wishFlight.current = null;
+    if (gratitudeDraft.current?.owner !== wishOwner) gratitudeDraft.current = null;
+    if (gratitudeFlight.current?.owner !== wishOwner) gratitudeFlight.current = null;
+  }, [wishOwner]);
+  const rememberWish = useCallback((text: string | null, topic: WishTopic,
+    mode: "journal" | "ephemeral", requestId?: string) => {
+    if (cornerAccountScopeRef.current.version !== wishOwner) return;
+    wishDraft.current = text ? { owner: wishOwner, text, topic, mode, requestId } : null;
+    // A returned form now owns its pending login handoff.
+    setPendingSave(old =>
+      old?.type === "wish" &&
+      old.item.category !== "Tri ân gia tiên" &&
+      old.item.category !== "Tri ân & Tưởng niệm"
+        ? null
+        : old,
+    );
+  }, [wishOwner]);
+  const rememberGratitude = useCallback((text: string | null, saveMode: boolean, requestId?: string) => {
+    if (cornerAccountScopeRef.current.version !== wishOwner) return;
+    gratitudeDraft.current = text ? { owner: wishOwner, text, saveMode, requestId } : null;
+    setPendingSave(old =>
+      old?.type === "wish" && old.item.category === "Tri ân & Tưởng niệm" ? null : old,
+    );
+  }, [wishOwner]);
   const [isLoginImmersive, setIsLoginImmersive] = useState(false);
 
   useEffect(() => {
     let active = true;
-    if (
-      new URLSearchParams(window.location.search).get("logout") ===
-      "unconfirmed"
-    ) {
-      toast.warning(
-        "Đã xóa phiên trên thiết bị, nhưng máy chủ chưa xác nhận thu hồi phiên do kết nối gián đoạn.",
-        "Đăng xuất chưa đồng bộ",
-      );
-    }
+    setSessionResolved(false);
+    setRestoreFailed(false);
+    const finishStartup = async () => {
+      try {
+        const result = await restoreSession();
+        if (!active) return;
 
-    void restoreSession().then(async (user) => {
-      if (!active) return;
-
-      setCurrentUser(user.user);
-      setUserCornerData(await loadUserCornerData(user.user));
-      if (user.status === "unavailable")
-        toast.warning(
-          "Chưa xác minh được phiên đăng nhập do mất kết nối. Vui lòng thử lại.",
-        );
-      setSessionResolved(true);
-
-      const session = loadUserSessionState(user.user, todayDateString);
-      setSelectedTopics(session.topics);
-      setIsCheckedIn(session.checkedIn);
-      setSelectedMood(session.mood);
-      setIsActionDone(session.actionDone);
-      setCurrentSignalId(initialUrlSignalId || session.signalId);
-      setPendingMoodCheckInId(session.checkInId || null);
-
-      if (user.user) {
-        try {
-          const preferences = await loadUserPreferences();
-          if (!active) return;
-          setUserSettings(preferences.settings);
-          setThemePreference((currentTheme) =>
-            currentTheme === "system"
-              ? preferences.settings.theme
-              : currentTheme,
-          );
-          setSelectedTopics(sanitizeCulturalTopics(preferences.topics));
-        } catch {
-          // Giữ cache cục bộ nếu máy chủ tạm thời không phản hồi.
+        if (result.status === "unavailable") {
+          setRestoreFailed(true);
+          return;
         }
+        const user = result.user;
+        const restoredDay = new Date().toDateString();
+        const session = loadUserSessionState(user, restoredDay);
+        const cornerData = await loadUserCornerData(user);
+        if (!active) return;
 
-        try {
-          const remoteNotes = await loadCalendarNotes();
-          if (active) {
-            if (remoteNotes.length > 0) {
-              for (const note of remoteNotes) {
-                try {
-                  const key = getCalendarNotesStorageKey(user.user.email);
-                  const current = loadCalendarPersonalNotes(user.user.email);
-                  if (!current.some((item) => item.id === note.id)) {
-                    localStorage.setItem(
-                      key,
-                      JSON.stringify([note, ...current]),
-                    );
-                  }
-                } catch {
-                  // Backend remains the source of truth when local cache is unavailable.
+        setCurrentUser(user);
+        setUserCornerData(cornerData);
+        setSelectedTopics(session.topics);
+        setRecordedDay(session.checkedIn ? restoredDay : null);
+        setSelectedMood(session.mood);
+        setIsActionDone(session.actionDone);
+        setCurrentSignalId(session.signalId);
+        setPendingMoodCheckInId(session.checkInId || null);
+        setAnalyzedSignal(null);
+        setJournalText("");
+        setPendingSave(null);
+
+        if (user) {
+          const initialPrefs = preferenceClock.snapshot();
+          void loadUserPreferences()
+            .then((preferences) => {
+              if (!active) return;
+              if (!initialPrefs.current()) return;
+              setUserSettings(prev => ({
+                ...prev, locale: preferences.settings.locale,
+                ...initialPrefs.pick(preferences.settings),
+              }));
+              const remoteTheme = preferences.settings.theme;
+              if (initialPrefs.current("theme") &&
+                  (remoteTheme === "system" || remoteTheme === "light" || remoteTheme === "dark")) {
+                setThemePreference(remoteTheme);
+              }
+              if (initialPrefs.current("topics")) {
+                const confirmed = confirmedTopics(preferences.topics);
+                if (confirmed) {
+                  setSelectedTopics(confirmed);
+                  cacheConfirmedTopics(user.email, confirmed);
                 }
               }
-            }
-          }
-        } catch {
-          // Giữ cache local nếu calendar API chưa sẵn sàng.
-        }
-      }
+            })
+            .catch(() => {
+              // Keep cached preferences if the server is temporarily unavailable.
+            });
 
-      if (user) {
-        const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
-        if (["account", "settings"].includes(path))
-          setScreen(path as NavScreen);
+          void refreshCalendarNotes(user.email, () => active);
+        }
+        if (active) setSessionResolved(true);
+      } catch {
+        if (active) setRestoreFailed(true);
       }
-    });
+    };
+
+    void finishStartup();
 
     return () => {
       active = false;
     };
-  }, [todayDateString]);
+  }, [restoreAttempt]);
+
 
   useEffect(() => {
     if (screen !== "login") {
@@ -851,22 +949,17 @@ export default function App() {
   );
 
   // Check-in theo tài khoản
-  const [isCheckedIn, setIsCheckedIn] = useState<boolean>(
-    initialSession.checkedIn,
+  // A new local day expires the check-in without restarting authentication.
+  const [recordedDay, setRecordedDay] = useState<string | null>(
+    initialSession.checkedIn ? todayDateString : null,
   );
+  const isCheckedIn = recordedDay === todayDateString;
+  const setIsCheckedIn = (checked: boolean) =>
+    setRecordedDay(checked ? todayDateString : null);
 
   // Mood theo tài khoản
-  const [selectedMood, setSelectedMood] = useState<MoodKey>(() => {
-    if (initialUrlSignal) {
-      return initialUrlSignal.mood;
-    }
-    return initialSession.mood;
-  });
-  const [selectedContextKey, setSelectedContextKey] = useState<MoodContextKey>(
-    () =>
-      getSignalById(initialUrlSignal?.id || initialSession.signalId)
-        ?.contextKey || "general",
-  );
+  const [selectedMood, setSelectedMood] = useState<MoodKey>(initialSession.mood);
+  const [selectedContextKey, setSelectedContextKey] = useState<MoodContextKey>("general");
   const [analyzedSignal, setAnalyzedSignal] = useState<SignalData | null>(null);
   const [moodRequestNotice, setMoodRequestNotice] = useState<string | null>(
     null,
@@ -874,9 +967,6 @@ export default function App() {
 
   // Current signal theo tài khoản
   const [currentSignalId, setCurrentSignalId] = useState<string>(() => {
-    if (initialUrlSignal) {
-      return initialUrlSignal.id;
-    }
     return initialUrlSignalId || initialSession.signalId;
   });
   const [pendingMoodCheckInId, setPendingMoodCheckInId] = useState<
@@ -886,6 +976,8 @@ export default function App() {
   const moodRequestControllerRef = useRef<AbortController | null>(null);
   const moodRequestVersionRef = useRef(0);
   const moodSubmittingRef = useRef(false);
+  const [moodTurn] = useState(createMoodTurn);
+  useEffect(() => () => moodTurn.reset(), [moodTurn, screen, currentUser?.email]);
   const [isMoodSubmitting, setIsMoodSubmitting] = useState(false);
   const moodSubmissionKeyRef = useRef<{
     fingerprint: string;
@@ -895,12 +987,18 @@ export default function App() {
   const resultSaveKeyRef = useRef<{ fingerprint: string; key: string } | null>(
     null,
   );
-  const resultSaveLockRef = useRef(false);
+  const [saveGuard] = useState(createMoodSaveGuard);
+  const [moodSaveStatus, setMoodSaveStatus] = useState<{
+    version: number; generation: number; phase: "saving" | "retry";
+  } | null>(null);
+  const currentSavePhase = moodSaveStatus &&
+    moodSaveStatus.version === moodRequestVersionRef.current &&
+    isSessionCurrent(moodSaveStatus.generation) ? moodSaveStatus.phase : undefined;
 
   // Trạng thái hành động hoàn thành theo từng tài khoản
   const [isActionDone, setIsActionDone] = useState<boolean>(() =>
     readActionDone(
-      initialUrlSignal?.id || initialSession.signalId,
+      initialUrlSignalId || initialSession.signalId,
       todayDateString,
       initialUser?.email,
     ),
@@ -943,6 +1041,8 @@ export default function App() {
     cornerDataVersionRef.current += 1;
     setUserCornerDataState(next);
   };
+  const xamSaveLocks = useRef(new Set<string>());
+  const xamClearVersion = useRef(0);
   const favoriteLocksRef = useRef(new Set<string>());
   const favoriteCacheQueueRef = useRef(Promise.resolve());
 
@@ -957,10 +1057,6 @@ export default function App() {
   });
 
   useEffect(() => {
-    if (isDemoMode()) ensureDemoSeeded();
-  }, []);
-
-  useEffect(() => {
     if (!sessionResolved) return;
 
     const scope = cornerAccountScopeRef.current;
@@ -973,28 +1069,7 @@ export default function App() {
         wishes: [],
       };
 
-      if (isDemoMode()) {
-        let active = true;
-        setCornerLoadState({ email: null, status: "loading" });
-        void Promise.all([
-          loadSavedSignals(),
-          loadSavedXam(),
-          loadSavedWishes(),
-        ])
-          .then(([signals, xam, wishes]) => {
-            if (!active || cornerAccountScopeRef.current !== scope) return;
-            setUserCornerData({ signals, xam, wishes });
-            setCornerLoadState({ email: null, status: "ready" });
-          })
-          .catch(() => {
-            if (!active || cornerAccountScopeRef.current !== scope) return;
-            setUserCornerData(empty);
-            setCornerLoadState({ email: null, status: "ready" });
-          });
-        return () => {
-          active = false;
-        };
-      }
+      
 
       setUserCornerData(empty);
       setCornerLoadState({
@@ -1077,7 +1152,7 @@ export default function App() {
       return;
     }
 
-    if (!currentUser && !isDemoMode()) {
+    if (!currentUser) {
       returnScreenRef.current = "account";
       navigateTo("login");
       return;
@@ -1152,12 +1227,8 @@ export default function App() {
   };
 
   // Active signal computed from currentSignalId
-  const activeSignal =
-    analyzedSignal?.id === currentSignalId
-      ? analyzedSignal
-      : getSignalById(currentSignalId) || getDefaultSignalForMood(selectedMood);
-  const publishedSignal =
-    analyzedSignal?.id === currentSignalId ? analyzedSignal : activeSignal;
+  const activeSignal = analyzedSignal?.id === currentSignalId ? analyzedSignal : null;
+  const publishedSignal = activeSignal;
 
   useEffect(() => {
     if (screen !== "result" || savedRecordId) return;
@@ -1191,9 +1262,9 @@ export default function App() {
 
   useEffect(() => {}, [currentUser?.email]);
 
-  // Tài khoản và cài đặt yêu cầu đăng nhập ngoài chế độ demo.
+  // Tài khoản và cài đặt yêu cầu đăng nhập.
   useEffect(() => {
-    if (!sessionResolved || isDemoMode()) return;
+    if (!sessionResolved) return;
     if (currentUser) return;
 
     const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
@@ -1209,7 +1280,8 @@ export default function App() {
 
     if (!needsLogin) return;
 
-    returnScreenRef.current = savedRecordId ? "result" : "account";
+    returnScreenRef.current = savedRecordId ? "result"
+      : path === "settings" || screen === "settings" ? "settings" : "account";
 
     setScreen("login");
 
@@ -1235,7 +1307,7 @@ export default function App() {
   // Handle URL history sync & direct link / popstate reload with full context restoration
   useEffect(() => {
     // If opened directly on /result without ?signalId=..., ensure URL query param is normalized
-    if (screen === "result" && !initialUrlSignalId && publishedSignal) {
+    if (screen === "result" && !initialUrlSignalId && !savedRecordId && publishedSignal) {
       window.history.replaceState(
         { screen: "result", signalId: publishedSignal.id, mood: selectedMood },
         "",
@@ -1247,6 +1319,12 @@ export default function App() {
       const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
       const params = new URLSearchParams(window.location.search);
 
+      if (path === "login" && currentUser && event.state?.fromKeo === true) {
+        window.history.replaceState({ screen: "today" }, "", "/");
+        setXinKeoDrawId(null);
+        setScreen("today");
+        return;
+      }
       setXinKeoDrawId(path === "xinkeo" ? params.get("drawId") : null);
 
       if (
@@ -1274,11 +1352,7 @@ export default function App() {
       if (urlSavedId) setOpenedSavedSignal(null);
       else setOpenedSavedSignal(null);
       if (urlSignalId) {
-        const sig = getSignalById(urlSignalId);
         setCurrentSignalId(urlSignalId);
-        if (sig) {
-          setSelectedMood(sig.mood);
-        }
       }
 
       // Restore article context
@@ -1303,8 +1377,7 @@ export default function App() {
       // Handle screen routing with guards for missing context
       if (
         ["account", "settings"].includes(path) &&
-        !currentUser &&
-        !isDemoMode()
+        !currentUser
       ) {
         setScreen("login");
       } else if (path === "loading") {
@@ -1344,6 +1417,7 @@ export default function App() {
           "login",
           "register",
           "forgot",
+          "reset-password",
           "xinkeo",
           "good-days",
           "horoscope",
@@ -1364,11 +1438,20 @@ export default function App() {
   }, [
     currentUser,
     isCheckedIn,
-    activeSignal.id,
+    activeSignal?.id,
     currentSignalId,
     selectedMood,
     selectedCultureRegion,
   ]);
+
+  const NON_RETURN_SCREENS: NavScreen[] = [
+    "login",
+    "register",
+    "forgot",
+    "reset-password",
+    "guest",
+  ];
+  const AUTH_PROTECTED_SCREENS: NavScreen[] = ["account", "settings"];
 
   const navigateTo = (
     newScreen: NavScreen,
@@ -1380,19 +1463,17 @@ export default function App() {
     const effectiveUser =
       authenticatedUser !== undefined
         ? authenticatedUser
-        : (currentUser ?? loadStoredUser());
+        : currentUser;
 
     if (
-      ["account", "settings"].includes(targetScreen) &&
-      !effectiveUser &&
-      !isDemoMode()
+      AUTH_PROTECTED_SCREENS.includes(targetScreen) &&
+      !effectiveUser
     ) {
+      returnScreenRef.current = targetScreen;
       targetScreen = "login";
-    }
-
-    if (
+    } else if (
       ["login", "register"].includes(targetScreen) &&
-      !["login", "register", "forgot"].includes(screen)
+      !NON_RETURN_SCREENS.includes(screen)
     ) {
       returnScreenRef.current = screen;
     }
@@ -1401,9 +1482,16 @@ export default function App() {
     let resolvedArticleId = undefined;
     let resolvedRitualId = undefined;
     let resolvedEventId = undefined;
+    const keepSavedRecord = targetScreen === "result" && Boolean(savedRecordId && !signalIdParam);
+
+    if (targetScreen !== "result" || Boolean(signalIdParam)) {
+      setSavedRecordId(null);
+      setSavedRecordNotice(null);
+      setOpenedSavedSignal(null);
+    }
 
     if (targetScreen === "result") {
-      if (!(savedRecordId && !signalIdParam)) {
+      if (!keepSavedRecord) {
         const resultId = signalIdParam?.trim() || publishedSignal?.id;
         if (!resultId) {
           targetScreen = "mood";
@@ -1416,10 +1504,9 @@ export default function App() {
     setScreen(targetScreen);
     url = targetScreen === "today" ? "/" : `/${targetScreen}`;
     if (targetScreen === "result") {
-      url =
-        savedRecordId && !resolvedSignalId
-          ? `/result?savedId=${encodeURIComponent(savedRecordId)}`
-          : `/result?signalId=${encodeURIComponent(resolvedSignalId!)}`;
+      url = keepSavedRecord
+        ? `/result?savedId=${encodeURIComponent(savedRecordId!)}`
+        : `/result?signalId=${encodeURIComponent(resolvedSignalId!)}`;
     } else if (targetScreen === "culture-detail") {
       resolvedArticleId =
         signalIdParam || selectedArticleId || "dinh-lang-bac-bo";
@@ -1466,26 +1553,38 @@ export default function App() {
     }
 
     const historyPayload = {
+      ...(targetScreen === "login" && screen === "xinkeo" &&
+        window.location.pathname === "/xinkeo" ? { fromKeo: true } : {}),
       screen: targetScreen,
       signalId: resolvedSignalId,
       savedId:
-        targetScreen === "result" ? savedRecordId || undefined : undefined,
+        targetScreen === "result" && !resolvedSignalId && keepSavedRecord
+          ? savedRecordId || undefined
+          : undefined,
       articleId: resolvedArticleId,
       ritualId: resolvedRitualId,
       eventId: resolvedEventId,
       mood: selectedMood,
     };
 
-    window.history.pushState(historyPayload, "", url);
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (currentUrl === url) {
+      window.history.replaceState(historyPayload, "", url);
+    } else {
+      window.history.pushState(historyPayload, "", url);
+    }
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const handleToggleAction = async (completed: boolean): Promise<boolean> => {
-    if (completed && !publishedSignal) return false;
+    if (moodTurn.busy() || (completed && !publishedSignal)) return false;
+    const generation = getSessionGeneration();
+    const version = moodRequestVersionRef.current;
+    const stillCurrent = () => isSessionCurrent(generation) && version === moodRequestVersionRef.current;
     const checkInId =
       pendingMoodCheckInId ||
       activeResultIdempotencyKeyRef.current ||
-      activeSignal.id;
+      activeSignal?.id || currentSignalId;
     if (currentUser) {
       if (!pendingMoodCheckInId) {
         toast.error(
@@ -1495,6 +1594,7 @@ export default function App() {
       }
       try {
         const updated = await updateMoodAction(pendingMoodCheckInId, completed);
+        if (!stillCurrent()) return false;
         if (
           !isConfirmedActionUpdate(pendingMoodCheckInId, completed, updated)
         ) {
@@ -1504,6 +1604,7 @@ export default function App() {
           return false;
         }
       } catch {
+        if (!stillCurrent()) return false;
         toast.error(
           "Chưa đồng bộ được trạng thái hành động. Trạng thái hiện tại được giữ.",
         );
@@ -1640,6 +1741,7 @@ export default function App() {
     ]).then((outcome) => {
       window.clearTimeout(deadlineTimer);
       if (requestVersion === moodRequestVersionRef.current) {
+        if (outcome.checkInId) confirmJournal();
         setMoodRequestNotice(outcome.notice);
         moodSubmittingRef.current = false;
         setIsMoodSubmitting(false);
@@ -1650,60 +1752,58 @@ export default function App() {
     navigateTo("loading");
   };
 
-  const handleChangeSignalContext = async (contextKey: MoodContextKey) => {
-    const requestVersion = ++moodRequestVersionRef.current;
-    const controller = new AbortController();
-    moodRequestControllerRef.current?.abort();
-    moodRequestControllerRef.current = controller;
-    const idempotencyKey = crypto.randomUUID();
-    try {
-      if (currentUser) {
-        const result = await createMoodCheckIn(
-          {
-            mood: selectedMood,
-            contextKey,
-            note: journalText.trim() || undefined,
-            idempotencyKey,
-          },
-          { signal: controller.signal },
-        );
-        if (requestVersion !== moodRequestVersionRef.current) return;
-        setPendingMoodCheckInId(result.checkIn.id);
+  const replaceSignal = async (contextKey: MoodContextKey, refresh: boolean) => {
+    if (!activeSignal || moodSubmittingRef.current || moodTurn.busy() || saveGuard.busy()) return;
+    const generation = getSessionGeneration();
+    const version = ++moodRequestVersionRef.current;
+    const mood = activeSignal.mood;
+    const input = { mood, contextKey, ...(refresh ? { excludeSignalId: activeSignal.id } : {}) };
+    const email = currentUser?.email;
+    const note = currentUser ? journalText.trim() || undefined : undefined;
+    await moodTurn.run(
+      JSON.stringify([generation, email, pendingMoodCheckInId, activeSignal.id, input, note]),
+      MOOD_REQUEST_DEADLINE_MS,
+      () => isSessionCurrent(generation) && version === moodRequestVersionRef.current,
+      async (idempotencyKey, signal) => {
+        if (currentUser) {
+          const result = await createMoodCheckIn({ ...input, note, idempotencyKey }, { signal });
+          return { signal: result.signal, id: result.checkIn.id };
+        }
+        const result = await analyzeMoodSignal(input, { signal });
+        return { signal: result.signal, id: null };
+      },
+      ({ signal, id }, key) => {
+        activeResultIdempotencyKeyRef.current = id ? null : key;
+        resultSaveKeyRef.current = null;
+        setPendingSave(previous => previous?.type === "signal" ? null : previous);
+        if (id) confirmJournal();
+        setPendingMoodCheckInId(id);
+        setAnalyzedSignal(signal);
+        setCurrentSignalId(signal.id);
+        setSelectedContextKey(contextKey);
+        setSelectedMood(mood);
+        setIsActionDone(false);
+        setIsCheckedIn(true);
+        setMoodRequestNotice(null);
         try {
-          localStorage.setItem(
-            getAccountScopedKey("tltl-current-checkin-id", currentUser.email),
-            result.checkIn.id,
-          );
+          localStorage.removeItem(getAccountScopedKey("tltl-action-done-date", email));
+          localStorage.setItem(getAccountScopedKey("tltl-current-checkin-id", email), id || key);
+          localStorage.setItem(getAccountScopedKey("tltl-current-signal-id", email), signal.id);
+          localStorage.setItem(getAccountScopedKey("tltl-last-checkin-date", email), new Date().toDateString());
+          localStorage.setItem(getAccountScopedKey("tltl-today-mood", email), mood);
         } catch {}
-        setAnalyzedSignal(result.signal);
-        setCurrentSignalId(result.signal.id);
-      } else {
-        const result = await analyzeMoodSignal(
-          { mood: selectedMood, contextKey },
-          { signal: controller.signal },
-        );
-        if (requestVersion !== moodRequestVersionRef.current) return;
-        setPendingMoodCheckInId(null);
-        activeResultIdempotencyKeyRef.current = idempotencyKey;
-        try {
-          localStorage.setItem(
-            getAccountScopedKey("tltl-current-checkin-id", undefined),
-            idempotencyKey,
-          );
-        } catch {}
-        setAnalyzedSignal(result.signal);
-        setCurrentSignalId(result.signal.id);
-      }
-      setMoodRequestNotice(null);
-      setSelectedContextKey(contextKey);
-      setIsActionDone(false);
-    } catch (error) {
-      if (requestVersion === moodRequestVersionRef.current)
-        toast.error(
-          getMoodContentUnavailableMessage(error) ||
-            "Chưa tải được gợi mở cho bối cảnh này. Nội dung hiện tại vẫn được giữ.",
-        );
-    }
+        if (window.location.pathname === "/result")
+          window.history.replaceState({ ...window.history.state, screen: "result", signalId: signal.id, mood },
+            "", "/result?signalId=" + encodeURIComponent(signal.id));
+      },
+      error => toast.error(getMoodContentUnavailableMessage(error) ||
+        "Chưa đổi được gợi mở. Nội dung hiện tại vẫn được giữ. Bạn hãy thử lại."),
+    );
+  };
+
+  const handleChangeSignalContext = (contextKey: MoodContextKey) => replaceSignal(contextKey, false);
+  const handleRefreshSignal = async () => {
+    if (activeSignal) await replaceSignal(activeSignal.contextKey || selectedContextKey, true);
   };
 
   const handleFinishLoading = () => {
@@ -1731,6 +1831,7 @@ export default function App() {
         outcome,
         Boolean(currentUser),
       );
+      resultSaveKeyRef.current = null;
       activeResultIdempotencyKeyRef.current =
         moodSubmissionKeyRef.current?.key || null;
       moodSubmissionKeyRef.current = null;
@@ -1788,132 +1889,20 @@ export default function App() {
     navigateTo("mood");
   };
 
-  const handleRefreshSignal = async () => {
-    if (moodSubmittingRef.current) return;
-    moodSubmittingRef.current = true;
-    const requestVersion = ++moodRequestVersionRef.current;
-    const controller = new AbortController();
-    moodRequestControllerRef.current?.abort();
-    moodRequestControllerRef.current = controller;
-    const idempotencyKey = crypto.randomUUID();
-    if (currentUser) {
-      try {
-        const contextKey = activeSignal.contextKey || selectedContextKey;
-        const checkIn = await createMoodCheckIn(
-          {
-            mood: activeSignal.mood,
-            contextKey,
-            note: journalText.trim() || undefined,
-            excludeSignalId: activeSignal.id,
-            idempotencyKey,
-          },
-          { signal: controller.signal },
-        );
-        if (requestVersion !== moodRequestVersionRef.current) return;
-        setPendingMoodCheckInId(checkIn.checkIn.id);
-        try {
-          localStorage.setItem(
-            getAccountScopedKey("tltl-current-checkin-id", currentUser.email),
-            checkIn.checkIn.id,
-          );
-        } catch {}
-        setIsActionDone(false);
-        setSelectedMood(activeSignal.mood);
-        setAnalyzedSignal(checkIn.signal);
-        setCurrentSignalId(checkIn.signal.id);
-        window.history.replaceState(
-          {
-            screen: "result",
-            signalId: checkIn.signal.id,
-            mood: activeSignal.mood,
-          },
-          "",
-          `/result?signalId=${encodeURIComponent(checkIn.signal.id)}`,
-        );
-      } catch {
-        if (requestVersion === moodRequestVersionRef.current)
-          toast.error("Chưa đổi được lời chiêm nghiệm. Bạn hãy thử lại.");
-      } finally {
-        if (requestVersion === moodRequestVersionRef.current)
-          moodSubmittingRef.current = false;
-      }
-      return;
-    }
-
-    try {
-      const contextKey = activeSignal.contextKey || selectedContextKey;
-      const analyzed = await analyzeMoodSignal(
-        {
-          mood: activeSignal.mood,
-          contextKey,
-          excludeSignalId: activeSignal.id,
-        },
-        { signal: controller.signal },
-      );
-      if (requestVersion !== moodRequestVersionRef.current) return;
-      activeResultIdempotencyKeyRef.current = idempotencyKey;
-      try {
-        localStorage.setItem(
-          getAccountScopedKey("tltl-current-checkin-id", undefined),
-          idempotencyKey,
-        );
-      } catch {}
-      setAnalyzedSignal(analyzed.signal);
-      setSelectedContextKey(contextKey);
-      setIsActionDone(false);
-      setSelectedMood(activeSignal.mood);
-      setCurrentSignalId(analyzed.signal.id);
-      setPendingMoodCheckInId(null);
-      try {
-        localStorage.setItem(
-          getAccountScopedKey("tltl-current-signal-id", undefined),
-          analyzed.signal.id,
-        );
-        localStorage.removeItem(
-          getAccountScopedKey("tltl-action-done-date", undefined),
-        );
-      } catch {}
-      window.history.replaceState(
-        {
-          screen: "result",
-          signalId: analyzed.signal.id,
-          mood: activeSignal.mood,
-        },
-        "",
-        `/result?signalId=${encodeURIComponent(analyzed.signal.id)}`,
-      );
-    } catch {
-      if (requestVersion === moodRequestVersionRef.current)
-        toast.error(
-          "Chưa đổi được lời chiêm nghiệm từ máy chủ. Bạn hãy thử lại.",
-        );
-    } finally {
-      if (requestVersion === moodRequestVersionRef.current)
-        moodSubmittingRef.current = false;
-    }
-  };
-
   const handleSaveResult = async () => {
-    if (resultSaveLockRef.current) return;
+    if (moodTurn.busy() || saveGuard.busy()) return;
     if (!publishedSignal) {
       toast.error("Chưa có lời chiêm nghiệm được xuất bản để lưu.");
       return;
     }
-    resultSaveLockRef.current = true;
-    const fingerprint = JSON.stringify([
+    const generation = getSessionGeneration();
+    const version = moodRequestVersionRef.current;
+    resultSaveKeyRef.current = saveIdentity(resultSaveKeyRef.current, [
       currentUser?.email?.trim().toLowerCase() || "guest",
-      activeSignal.id,
-      journalText.trim(),
-    ]);
-    const pendingKey =
-      pendingSave?.type === "signal" ? pendingSave.item.idempotencyKey : null;
-    if (pendingKey) resultSaveKeyRef.current = { fingerprint, key: pendingKey };
-    if (resultSaveKeyRef.current?.fingerprint !== fingerprint) {
-      resultSaveKeyRef.current = {
-        fingerprint,
-        key: activeResultIdempotencyKeyRef.current || crypto.randomUUID(),
-      };
-    }
+      activeSignal.id, journalText.trim(), isActionDone,
+      activeSignal.contextKey || selectedContextKey, pendingMoodCheckInId,
+      activeSignal.mood, activeSignal.resultToken,
+    ], activeResultIdempotencyKeyRef.current);
     const idempotencyKey = resultSaveKeyRef.current.key;
     const createdAt = Date.now();
     const newEntry: SavedSignalItem & { idempotencyKey: string } = {
@@ -1950,8 +1939,13 @@ export default function App() {
       );
     } catch {}
 
+    const ticket = saveGuard.begin(() =>
+      isSessionCurrent(generation) && version === moodRequestVersionRef.current);
+    if (!ticket) return;
+    const saving = { version, generation, phase: "saving" } as const;
+    setMoodSaveStatus(saving);
     try {
-      if (!currentUser && !isDemoMode()) {
+      if (!currentUser) {
         setPendingSave({ type: "signal", item: newEntry });
         navigateTo("login");
         return;
@@ -1966,6 +1960,10 @@ export default function App() {
         signalSnapshot: activeSignal,
         idempotencyKey,
       });
+      if (!ticket.current()) return;
+      if (!matchesMoodReceipt(remoteEntry, activeSignal.id, pendingMoodCheckInId, journalText)) {
+        throw new Error("Unexpected mood save confirmation");
+      }
       setUserCornerData((previous) => ({
         ...previous,
         signals: [
@@ -1973,6 +1971,7 @@ export default function App() {
           ...previous.signals.filter((entry) => entry.id !== remoteEntry.id),
         ],
       }));
+      if (remoteEntry.id) confirmJournal();
       setPendingMoodCheckInId(remoteEntry.id);
       try {
         localStorage.setItem(
@@ -1988,18 +1987,52 @@ export default function App() {
         "Lưu thành công",
       );
     } catch (error) {
-      setPendingSave({ type: "signal", item: newEntry });
+      if (!ticket.current()) return;
       if (error instanceof ApiError && error.status === 404) {
         toast.error(
           "Nội dung này đã bị thu hồi hoặc không còn được phát hành. Kết quả đang mở vẫn được giữ.",
         );
       } else {
+        if (!(error instanceof ApiError) || error.status === 0 || error.status === 408 ||
+            error.status === 429 || error.status >= 500) {
+          setMoodSaveStatus({ version, generation, phase: "retry" });
+        }
         toast.error(
           "Chưa lưu được lời chiêm nghiệm. Kết quả và ghi chú vẫn được giữ để thử lại.",
         );
       }
     } finally {
-      resultSaveLockRef.current = false;
+      ticket.finish();
+      setMoodSaveStatus(latest => latest === saving ? null : latest);
+    }
+  };
+
+  const [guestIssue,setGuestIssue] = useState<{
+    generation:number; email:string; item:SavedXinXamItem; topic:string;
+    message:string; retry:boolean; busy:boolean;
+  } | null>(null);
+  const guestBusy = useRef(new Set<number>());
+  const retryGuest = async () => {
+    const issue=guestIssue;
+    if (!issue || !issue.retry || issue.busy || guestBusy.current.has(issue.generation)) return;
+    const {generation,email,item,topic}=issue;
+    const scope=cornerAccountScopeRef.current;
+    const version=xamClearVersion.current;
+    const current=()=>isSessionCurrent(generation) && scope===cornerAccountScopeRef.current &&
+      scope.email===email && version===xamClearVersion.current;
+    if (!current()) return;
+    guestBusy.current.add(generation);
+    setGuestIssue({...issue,busy:true});
+    try {
+      const saved=confirmGuestDraw(item,await saveXam(guestRequest(item,topic)));
+      if (!current()) return;
+      setUserCornerData(prev=>({...prev,xam:mergeSavedDraw(prev.xam,saved)}));
+      setGuestIssue(null);
+      toast.success("Đã lưu quẻ số " + saved.stickNumber + " vào Góc của tôi.");
+    } catch(error) {
+      if(current()) setGuestIssue({...issue,busy:false,...guestFailure(error instanceof ApiError ? error.status : undefined)});
+    } finally {
+      guestBusy.current.delete(generation);
     }
   };
 
@@ -2007,13 +2040,8 @@ export default function App() {
     name?: string,
     email?: string,
     role?: string,
+    userId?: string,
   ) => {
-    const themeBeforeAuthentication =
-      themePreference === "system"
-        ? dark
-          ? "dark"
-          : "light"
-        : themePreference;
     const authenticatedEmail = email?.trim().toLowerCase();
     if (!authenticatedEmail) {
       toast.error(
@@ -2021,8 +2049,11 @@ export default function App() {
       );
       return;
     }
-    const userRole = role || loadStoredUser()?.role;
+    const cachedProfile = loadStoredUser();
+    const matchingProfile = cachedProfile?.email === authenticatedEmail ? cachedProfile : null;
+    const userRole = role || matchingProfile?.role;
     const user: UserProfile = {
+      id: userId || matchingProfile?.id,
       name: name?.trim() || authenticatedEmail.split("@")[0],
       email: authenticatedEmail,
       role: userRole,
@@ -2051,9 +2082,15 @@ export default function App() {
     }
 
     // Giữ nội dung đang chờ trước khi cập nhật state.
+    const authGeneration = getSessionGeneration();
     const pending = pendingSave;
+    setGuestIssue(null);
+    let xamSaved = false;
+    let retryPendingWish = false;
+    let wishCacheFailed = false;
 
     const existingData = await loadUserCornerData(user);
+    if (!isSessionCurrent(authGeneration)) return;
 
     const nextData: UserCornerData = {
       signals: [...existingData.signals],
@@ -2079,41 +2116,48 @@ export default function App() {
         ];
         savedGuestCheckInId = item.id;
       } else if (pending?.type === "xam") {
-        const item = await saveXam({
-          drawId: pending.item.drawId,
-          resultToken: pending.item.resultToken,
-          stickNumber: pending.item.stickNumber,
-          topic: pending.item.category,
-          region: pending.item.region,
-          category: pending.item.category,
-          fortuneType: pending.item.fortuneType,
-          quote: pending.item.quote,
-        });
-
-        nextData.xam = [
-          item,
-          ...nextData.xam.filter((entry) => entry.id !== item.id),
-        ];
+        try {
+          const saved = confirmGuestDraw(pending.item,
+            await saveXam(guestRequest(pending.item,pending.topic)));
+          if (!isSessionCurrent(authGeneration)) return;
+          nextData.xam = mergeSavedDraw(nextData.xam, saved);
+          xamSaved = true;
+        } catch (error) {
+          if (!isSessionCurrent(authGeneration)) return;
+          setGuestIssue({ generation:authGeneration, email:user.email, item:pending.item,
+            topic:pending.topic, busy:false, ...guestFailure(error instanceof ApiError ? error.status : undefined) });
+        }
       } else if (pending?.type === "wish") {
-        const item = await saveWish(
-          pending.item.content,
-          pending.item.category,
-          pending.item.id,
-        );
+        const { content, category, id } = pending.item;
+        const response = await saveWish(content, category, id);
+        if (!isSessionCurrent(authGeneration)) return;
+        const item = confirmedWish(response, id, content, category);
         nextData.wishes = [
           item,
           ...nextData.wishes.filter((entry) => entry.id !== item.id),
         ];
       }
     } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : "Chưa lưu được nội dung đang chờ. Vui lòng thử lại.",
-      );
+      if (!isSessionCurrent(authGeneration)) return;
+      if (pending?.type !== "wish") {
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : "Chưa lưu được nội dung đang chờ. Vui lòng thử lại.",
+        );
+      }
       if (pending?.type === "signal") {
         setCurrentUser(user);
         setUserCornerData(existingData);
+        setPendingMoodCheckInId(null);
+        setPendingSave(null);
+        activeResultIdempotencyKeyRef.current = null;
+        resultSaveKeyRef.current = saveIdentity(null, [
+          user.email.trim().toLowerCase(), pending.item.signalId,
+          pending.item.journal?.trim() || "", Boolean(pending.item.actionDone),
+          pending.item.contextKey || "general", null, pending.item.mood,
+          pending.item.signalSnapshot?.resultToken,
+        ], pending.item.idempotencyKey);
         setAnalyzedSignal(pending.item.signalSnapshot || null);
         setCurrentSignalId(pending.item.signalId);
         setSelectedMood(pending.item.mood);
@@ -2121,16 +2165,17 @@ export default function App() {
         setJournalText(pending.item.journal || "");
         setIsActionDone(Boolean(pending.item.actionDone));
         navigateTo("result", pending.item.signalId, user);
-      } else if (pending?.type === "wish") {
-        setCurrentUser(user);
-        setUserCornerData(existingData);
-        setPendingSave(pending);
-
-        navigateTo("wish", undefined, user);
       }
-      return;
+      if (pending?.type !== "wish") return;
+      // Finish account initialization even if the wish needs a retry.
+      retryPendingWish = true;
     }
-    await saveUserCornerData(user.email, nextData);
+    if (!isSessionCurrent(authGeneration)) return;
+    if (pending?.type !== "xam" && !retryPendingWish) {
+      const cached = await saveUserCornerData(user.email, nextData);
+      wishCacheFailed = pending?.type === "wish" && !cached;
+    }
+    if (!isSessionCurrent(authGeneration)) return;
     saveStoredProfile(user);
 
     const userSession = loadUserSessionState(user, todayDateString);
@@ -2139,32 +2184,33 @@ export default function App() {
     setUserCornerData(nextData);
     setSelectedTopics(userSession.topics);
 
+    const initialPrefs = preferenceClock.snapshot();
     void loadUserPreferences()
       .then((preferences) => {
-        setUserSettings(preferences.settings);
-        setThemePreference((currentTheme) =>
-          currentTheme === "system" ? themeBeforeAuthentication : currentTheme,
-        );
-        setSelectedTopics(sanitizeCulturalTopics(preferences.topics));
+
+        if (!initialPrefs.current()) return;
+        setUserSettings(prev => ({
+          ...prev, locale: preferences.settings.locale,
+          ...initialPrefs.pick(preferences.settings),
+        }));
+        const remoteTheme = preferences.settings.theme;
+        if (initialPrefs.current("theme") &&
+            (remoteTheme === "system" || remoteTheme === "light" || remoteTheme === "dark")) {
+          setThemePreference(remoteTheme);
+        }
+        if (initialPrefs.current("topics")) {
+          const confirmed = confirmedTopics(preferences.topics);
+          if (confirmed) {
+            setSelectedTopics(confirmed);
+            cacheConfirmedTopics(user.email, confirmed);
+          }
+        }
       })
       .catch(() => {
         // Phiên đăng nhập vẫn hợp lệ; giữ tùy chọn cache để người dùng tiếp tục.
       });
 
-    void loadCalendarNotes()
-      .then((remoteNotes) => {
-        if (remoteNotes.length > 0) {
-          try {
-            localStorage.setItem(
-              getCalendarNotesStorageKey(user.email),
-              JSON.stringify(remoteNotes),
-            );
-          } catch {
-            // Backend remains the source of truth.
-          }
-        }
-      })
-      .catch(() => {});
+    void refreshCalendarNotes(user.email);
 
     if (pending?.type === "signal") {
       const savedSignal = pending.item.signalSnapshot;
@@ -2182,6 +2228,7 @@ export default function App() {
       setSelectedMood(savedSignal.mood);
       setCurrentSignalId(savedSignal.id);
       setJournalText(pending.item.journal || "");
+      if (savedGuestCheckInId) setJournalRevision(null);
 
       try {
         localStorage.setItem(
@@ -2249,15 +2296,41 @@ export default function App() {
     setIsActionDone(userSession.actionDone);
     setCurrentSignalId(userSession.signalId);
     setJournalText("");
+    if (pending?.type === "wish" && retryPendingWish) {
+      returnScreenRef.current = null;
+      setPendingSave(pending);
+      navigateTo(
+        pending.item.category === "Tri ân gia tiên"
+          ? "ancestor-altar"
+          : pending.item.category === "Tri ân & Tưởng niệm"
+            ? "gratitude"
+            : "wish",
+        undefined,
+        user,
+      );
+      toast.error("Đã đăng nhập nhưng chưa xác nhận được việc lưu. Lời viết vẫn ở đây để bạn thử lại.");
+      return;
+    }
     setPendingSave(null);
+
+    if (pending?.type === "xam") {
+      returnScreenRef.current = null;
+      if (xamSaved) toast.success("Đã lưu quẻ số " + pending.item.stickNumber + " vào Góc của tôi.");
+      navigateTo("account", undefined, user);
+      return;
+    }
 
     if (pending?.type === "wish") {
       returnScreenRef.current = null;
 
-      toast.success(
-        "Lời gửi gắm đã được lưu vào Góc của tôi.",
-        "Đăng nhập và lưu thành công",
-      );
+      if (wishCacheFailed) {
+        toast.info("Đã lưu lời gửi gắm trên máy chủ. Thiết bị chưa cập nhật được bộ nhớ đệm.");
+      } else {
+        toast.success(
+          "Lời gửi gắm đã được lưu vào Góc của tôi.",
+          "Đăng nhập và lưu thành công",
+        );
+      }
 
       navigateTo("account", undefined, user);
       return;
@@ -2269,12 +2342,16 @@ export default function App() {
     );
     const targetScreen =
       returnScreenRef.current &&
-      !["login", "register", "forgot", "guest"].includes(
-        returnScreenRef.current,
-      )
+      !NON_RETURN_SCREENS.includes(returnScreenRef.current)
         ? returnScreenRef.current
         : "today";
     returnScreenRef.current = null;
+    // Reuse the original throw page, including its draw and session parameters.
+    if (targetScreen === "xinkeo" && window.location.pathname === "/login" &&
+        window.history.state?.fromKeo === true && window.history.length > 1) {
+      window.history.back();
+      return;
+    }
     navigateTo(targetScreen, undefined, user);
   };
 
@@ -2293,9 +2370,38 @@ export default function App() {
     await handleLogout();
   };
 
+  const logoutBusy = useRef(false);
   const handleLogout = async () => {
-    const logoutResult = await logoutAccount();
+    if (logoutBusy.current) return;
+    logoutBusy.current = true;
+    try {
+      const result = await logoutAccount();
+      if (result.completedGeneration !== undefined && isSessionCurrent(result.completedGeneration)) finishLogout(result);
+    } finally {
+      logoutBusy.current = false;
+    }
+  };
 
+  const handleSecurityComplete = (changed: boolean) => {
+    beginSessionTransition();
+    clearStoredUser();
+    window.dispatchEvent(new CustomEvent("tltl:local-session", { detail: "logout" }));
+    finishLogout({ serverRevoked: true, pushDetached: true }, changed
+      ? "Đã đổi mật khẩu và đăng xuất tất cả thiết bị. Vui lòng đăng nhập lại."
+      : "Đã đăng xuất tất cả thiết bị.");
+    const generation = getSessionGeneration();
+    void import("./data/pushService").then(service =>
+      isSessionCurrent(generation) ? service.detachDevicePushForLogout(true) : true
+    ).catch(() => false).then(ok => {
+      if (!ok && isSessionCurrent(generation)) toast.warning("Chưa tắt được thông báo trên trình duyệt này.");
+    });
+  };
+
+  const finishLogout = (logoutResult: {serverRevoked: boolean; pushDetached: boolean}, notice?: string) => {
+
+    moodTurn.reset();
+    saveGuard.reset();
+    setGuestIssue(null);
     const guestSession = loadUserSessionState(null, todayDateString);
 
     setCurrentUser(null);
@@ -2335,7 +2441,7 @@ export default function App() {
     // Truyền null rõ ràng để không dùng hồ sơ của lần render cũ.
     if (logoutResult.serverRevoked)
       toast.info(
-        "Phiên trên máy chủ đã được thu hồi và dữ liệu nhạy cảm trên thiết bị đã được xóa.",
+        notice ?? "Phiên đăng nhập trên thiết bị này đã kết thúc.",
         "Đã đăng xuất",
       );
     else
@@ -2356,11 +2462,7 @@ export default function App() {
     email?: string;
   }): Promise<boolean> => {
     if (!currentUser) {
-      const cleanName = updated.name.trim();
-      if (!isDemoMode() || !cleanName || cleanName.length > 120) return false;
-      writeDemoValue("profile-name", cleanName);
-      setDemoProfileName(cleanName);
-      return true;
+      return false;
     }
 
     const cleanName = updated.name.trim();
@@ -2370,8 +2472,11 @@ export default function App() {
     }
 
     try {
-      const updatedUser = await updateProfile(cleanName);
-      saveStoredProfile(updatedUser);
+      const generation = getSessionGeneration();
+      const saved = await updateProfile(cleanName);
+      if (!isSessionCurrent(generation) || saved.email !== currentUser.email.trim().toLowerCase()) return false;
+      const updatedUser = { ...currentUser, ...saved };
+      if (!saveStoredProfile(updatedUser)) toast.warning("Đã lưu tên trên máy chủ. Trình duyệt chưa lưu được hồ sơ.");
       setCurrentUser(updatedUser);
       return true;
     } catch {
@@ -2382,76 +2487,79 @@ export default function App() {
   const handleSaveTopics = async (topics: string[]): Promise<boolean> => {
     const nextTopics = sanitizeCulturalTopics(topics);
     if (!currentUser) {
-      if (!isDemoMode()) return false;
-      setSelectedTopics(nextTopics);
-      writeDemoValue("selected-topics", nextTopics);
-      return true;
+      return false;
     }
 
     try {
-      const savedTopics = sanitizeCulturalTopics(
-        await replaceTopics(nextTopics),
-      );
-      setSelectedTopics(savedTopics);
-      try {
-        localStorage.setItem(
-          getAccountScopedKey("tltl-selected-topics", currentUser.email),
-          JSON.stringify(savedTopics),
-        );
-      } catch {
-        // Backend là nguồn dữ liệu chính; cache local có thể không khả dụng.
-      }
+      const attempt = preferenceClock.start("topics");
+      const confirmed = confirmedTopics(await replaceTopics(nextTopics), nextTopics);
+      if (!attempt.current("topics") || !confirmed) return false;
+      setSelectedTopics(confirmed);
+      cacheConfirmedTopics(currentUser.email, confirmed);
       return true;
     } catch {
       return false;
     }
   };
+
+  const themeQueue = useRef<{
+    owner: number;
+    confirmed: typeof themePreference;
+    tail: Promise<void>;
+  } | null>(null);
+  const [savingThemeFor, setSavingThemeFor] = useState<number | null>(null);
 
   const handleChangeTheme = async (
     theme: typeof themePreference,
   ): Promise<boolean> => {
-    if (!currentUser) {
-      if (!isDemoMode()) return false;
-      setThemePreference(theme);
-      setUserSettings((previous) => {
-        const next = { ...previous, theme };
-        writeDemoValue("user-settings", next);
-        return next;
-      });
-      return true;
-    }
-    const previous = themePreference;
+    if (!currentUser) return false;
+    const owner = getSessionGeneration();
+    const attempt = preferenceClock.start("theme");
+    const queue = themeQueue.current?.owner === owner
+      ? themeQueue.current
+      : { owner, confirmed: themePreference, tail: Promise.resolve() };
+    themeQueue.current = queue;
+    setSavingThemeFor(owner);
     setThemePreference(theme);
 
+    const task = queue.tail.then(async () => {
+      if (!attempt.current("theme")) return false;
+      try {
+        const saved = await updateSettings({ theme });
+        if (!isSessionCurrent(owner)) return false;
+        if (saved.theme !== theme) throw new Error("Unexpected theme");
+        queue.confirmed = saved.theme;
+        setUserSettings(prev => ({ ...prev, theme: saved.theme }));
+        return attempt.current("theme");
+      } catch {
+        if (attempt.current("theme")) {
+          setThemePreference(queue.confirmed);
+          toast.warning("Chưa xác nhận được giao diện mới. Hãy kiểm tra kết nối và thử lại.");
+        }
+        return false;
+      }
+    });
+    const tail = task.then(() => undefined, () => undefined);
+    queue.tail = tail;
     try {
-      const saved = await updateSettings({ theme });
-      setUserSettings(saved);
-      setThemePreference(saved.theme);
-      return true;
-    } catch {
-      setThemePreference(previous);
-      return false;
+      return await task;
+    } finally {
+      if (themeQueue.current === queue && queue.tail === tail) {
+        themeQueue.current = null;
+        setSavingThemeFor(null);
+      }
     }
   };
 
   const handleChangeNotifications = async (
-    notifications: Pick<
-      UserSettings,
-      "emailNotifications" | "pushNotifications"
-    >,
+    key: NotificationKey, enabled: boolean,
   ): Promise<boolean> => {
-    if (!currentUser) {
-      if (!isDemoMode()) return false;
-      setUserSettings((previous) => {
-        const next = { ...previous, ...notifications };
-        writeDemoValue("user-settings", next);
-        return next;
-      });
-      return true;
-    }
+    if (!currentUser) return false;
+    const attempt = preferenceClock.start(key);
     try {
-      const saved = await updateSettings(notifications);
-      setUserSettings(saved);
+      const saved = await updateSettings({ [key]: enabled });
+      if (!attempt.current(key) || saved[key] !== enabled) return false;
+      setUserSettings(prev => ({ ...prev, [key]: enabled }));
       return true;
     } catch {
       return false;
@@ -2497,7 +2605,7 @@ export default function App() {
     const scope = cornerAccountScopeRef.current;
     const email = scope.email;
 
-    if (!email && !isDemoMode()) return false;
+    if (!email) return false;
 
     const lockId = `${scope.version}:${kind}:${id}`;
 
@@ -2528,14 +2636,7 @@ export default function App() {
 
       if (!isCurrentAccount()) return false;
 
-      if (isDemoMode()) {
-        const current = userCornerDataRef.current;
-        setUserCornerData({
-          ...current,
-          [kind]: current[kind].filter((item) => item.id !== id),
-        });
-        return true;
-      }
+      
 
       // Dùng cùng hàng đợi với cập nhật yêu thích để tránh
       // hai thao tác ghi đè bộ nhớ đệm của nhau.
@@ -2630,7 +2731,7 @@ export default function App() {
     const scope = cornerAccountScopeRef.current;
     const email = scope.email;
 
-    if (!email && !isDemoMode()) return;
+    if (!email) return;
 
     const lockId = `${scope.version}:${kind}:${id}`;
 
@@ -2661,15 +2762,7 @@ export default function App() {
 
       if (!isCurrentAccount()) return;
 
-      if (isDemoMode()) {
-        setUserCornerData((current) => ({
-          ...current,
-          [kind]: current[kind].map((item) =>
-            item.id === id ? { ...item, starred: remoteItem.starred } : item,
-          ),
-        }));
-        return;
-      }
+      
 
       const remoteStarred = remoteItem.starred;
 
@@ -2742,21 +2835,22 @@ export default function App() {
   };
 
   const handleToggleStarSignal = (id: string) => {
-    void handleToggleFavorite("signals", id);
+    return handleToggleFavorite("signals", id);
   };
 
   const handleToggleStarXam = (id: string) => {
-    void handleToggleFavorite("xam", id);
+    return handleToggleFavorite("xam", id);
   };
 
   const handleToggleStarWish = (id: string) => {
-    void handleToggleFavorite("wishes", id);
+    return handleToggleFavorite("wishes", id);
   };
 
   const handleSavePrivateWish = async (
     content: string,
     category: string,
     requestId: string = crypto.randomUUID(),
+    signal?: AbortSignal,
   ): Promise<boolean> => {
     const cleanContent = content.trim();
 
@@ -2768,7 +2862,7 @@ export default function App() {
     const email = scope.email;
     const createdAt = Date.now();
 
-    if (!email && !isDemoMode()) {
+    if (!email) {
       const newWish: SavedWishItem = {
         id: requestId,
         category,
@@ -2788,17 +2882,21 @@ export default function App() {
       return false;
     }
 
-    const isCurrentAccount = () => cornerAccountScopeRef.current === scope;
+    const wishGeneration = getSessionGeneration();
+    const isCurrentAccount = () => cornerAccountScopeRef.current === scope &&
+      isSessionCurrent(wishGeneration);
 
     let remoteWish: SavedWishItem;
 
     try {
-      remoteWish = await saveWish(cleanContent, category, requestId);
+      const response = await saveWish(cleanContent, category, requestId, signal);
+      if (!isCurrentAccount()) return false;
+      remoteWish = confirmedWish(response, requestId, cleanContent, category);
     } catch (error) {
       if (isCurrentAccount()) {
         toast.error(
-          error instanceof Error
-            ? error.message
+          signal?.aborted ? "Chờ xác nhận quá lâu. Hãy kiểm tra Góc của tôi trước khi thử lại."
+            : error instanceof Error ? error.message
             : "Chưa xác nhận được việc lưu lời gửi gắm.",
         );
       }
@@ -2808,16 +2906,7 @@ export default function App() {
 
     if (!isCurrentAccount()) return false;
 
-    if (isDemoMode()) {
-      setUserCornerData((previous) => ({
-        ...previous,
-        wishes: [
-          remoteWish,
-          ...previous.wishes.filter((item) => item.id !== remoteWish.id),
-        ],
-      }));
-      return true;
-    }
+    
 
     // Dùng cùng hàng đợi với xóa và yêu thích.
     const cacheWrite = favoriteCacheQueueRef.current.then(async () => {
@@ -2873,18 +2962,28 @@ export default function App() {
     day: number;
     month: number;
     year: number;
-  }): Promise<boolean> => {
+    note?: string;
+  }): Promise<boolean | "remote" | "conflict"> => {
     try {
+      const cleanNote = dayData.note?.trim() || "";
       const currentList = loadCalendarPersonalNotes(currentUser?.email);
 
-      const exists = currentList.some(
+      const existing = currentList.find(
         (note) =>
           note.title === dayData.title &&
           note.day === dayData.day &&
           note.month === dayData.month &&
           note.year === dayData.year,
       );
-      if (exists && !currentUser) return true;
+      if (existing && !currentUser) {
+        const existingRecord = existing as typeof existing & { note?: string };
+        const existingNote =
+          existingRecord.note ??
+          (existing.shortDesc === "Ngày dự định do bạn chọn."
+            ? ""
+            : existing.shortDesc);
+        return existingNote === cleanNote ? true : "conflict";
+      }
 
       const lunarInfo = getReliableLunarDate(
         dayData.day,
@@ -2897,7 +2996,7 @@ export default function App() {
         title: dayData.title,
         typeLabel: "Ghi chú cá nhân",
         region: "Cá nhân",
-        shortDesc: "Ngày dự định do bạn chọn.",
+        shortDesc: cleanNote || "Ngày dự định do bạn chọn.",
         lunarDate: lunarInfo
           ? `Ngày ${lunarInfo.lunarDay}/${lunarInfo.lunarMonth} âm lịch (${lunarInfo.canChiYear})`
           : "Chưa có thông tin âm lịch",
@@ -2905,30 +3004,49 @@ export default function App() {
         month: dayData.month,
         year: dayData.year,
         type: "personal" as const,
+        ...(cleanNote ? { note: cleanNote } : {}),
       };
 
-      const savedNote =
-        currentUser || isDemoMode() ? await saveCalendarNote(dayData) : newNote;
+      const savedNote = currentUser
+        ? await saveCalendarNote({
+            title: dayData.title,
+            day: dayData.day,
+            month: dayData.month,
+            year: dayData.year,
+            ...(cleanNote ? { note: cleanNote } : {}),
+          })
+        : newNote;
+      if (currentUser) {
+        if (
+          !savedNote?.id ||
+          savedNote.title !== dayData.title ||
+          savedNote.day !== dayData.day ||
+          savedNote.month !== dayData.month ||
+          savedNote.year !== dayData.year
+        ) {
+          return false;
+        }
+        if (cornerAccountScopeRef.current.version !== wishOwner) return "remote";
+      }
+      const latest = loadCalendarPersonalNotes(currentUser?.email);
+      const cachedNote = currentUser
+        ? {
+            ...savedNote,
+            lunarDate: savedNote.lunarDate || newNote.lunarDate,
+            shortDesc: savedNote.shortDesc || newNote.shortDesc,
+            synced: true,
+          }
+        : savedNote;
       const nextList = [
-        savedNote,
-        ...currentList.filter(
-          (note) =>
-            !(
-              note.title === dayData.title &&
-              note.day === dayData.day &&
-              note.month === dayData.month &&
-              note.year === dayData.year
-            ),
-        ),
+        cachedNote,
+        ...latest.filter((note) => note.id !== savedNote.id),
       ];
-      localStorage.setItem(
-        getCalendarNotesStorageKey(currentUser?.email),
-        JSON.stringify(nextList),
-      );
-      window.dispatchEvent(new Event(CALENDAR_NOTES_CHANGED_EVENT));
-
-      return true;
-    } catch {
+      const cached = saveCalendarPersonalNotes(currentUser?.email, nextList);
+      return cached || (currentUser ? "remote" : false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        return "conflict";
+      }
       return false;
     }
   };
@@ -2954,6 +3072,20 @@ export default function App() {
     sessionResolved &&
     cornerHasCurrentResult &&
     cornerLoadState.status === "ready";
+
+  const savedToday = screen === "today" && currentUser && cornerReady &&
+    isCheckedIn && !publishedSignal && pendingMoodCheckInId && currentSignalId
+    ? userCornerData.signals.find(entry =>
+        entry.id === pendingMoodCheckInId &&
+        entry.signalId === currentSignalId &&
+        entry.contentStatus === "available" &&
+        typeof entry.createdAt === "number" &&
+        new Date(entry.createdAt).toDateString() === recordedDay &&
+        entry.mood === selectedMood &&
+        entry.signalSnapshot?.id === currentSignalId &&
+        entry.signalSnapshot.mood === selectedMood &&
+        entry.signalSnapshot.poem && entry.signalSnapshot.action)
+    : undefined;
 
   const cornerFailed =
     sessionResolved &&
@@ -2992,6 +3124,7 @@ export default function App() {
             "xinkeo",
             "sanctuary",
             "ancestor-altar",
+            "horoscope",
             "astrology",
           ].includes(screen)
         ? "experience"
@@ -3015,65 +3148,57 @@ export default function App() {
     });
   }, []);
 
+  if (!sessionResolved && (initialUser || restoreFailed || restoreAttempt > 0)) {
+    return (
+      <main className={`app-shell ${dark ? "dark" : ""} grid min-h-dvh place-items-center p-5`}>
+        <section className="mx-auto my-auto w-full max-w-md rounded-2xl border border-line bg-surface p-6 text-center text-ink shadow-sm">
+          <p className="mb-3 font-display text-accent">Tin Lắm Tâm Linh</p>
+          {restoreFailed ? (
+            <>
+              <h1 role="alert" className="font-display text-2xl font-semibold">Chưa thể xác nhận phiên đăng nhập</h1>
+              <p className="my-4 text-sm leading-relaxed text-muted">
+                Hãy kiểm tra kết nối và thử lại. Nếu máy chủ đang bận, bạn có thể thử lại sau ít phút.
+              </p>
+              <button type="button" onClick={retryRestore}
+                className="min-h-11 rounded-xl bg-[#8f202b] px-6 py-3 font-semibold text-white focus-visible:outline-offset-4">
+                Thử lại
+              </button>
+            </>
+          ) : (
+            <p role="status">Đang kiểm tra phiên đăng nhập…</p>
+          )}
+        </section>
+      </main>
+    );
+  }
+
   return (
     <div
       className={`app-shell ${dark ? "dark" : ""} ${["login", "register", "forgot", "reset-password"].includes(screen) ? "lg:h-screen lg:max-h-screen lg:overflow-hidden" : ""}`}
     >
-      {isDemoMode() && (
-        <aside
-          role="status"
-          aria-label="Thông báo chế độ demo"
-          className="relative z-[80] flex flex-wrap items-center justify-between gap-2.5 border-b border-amber-600/30 bg-gradient-to-r from-amber-500/12 via-amber-500/18 to-amber-500/12 px-4 sm:px-6 py-2 text-xs text-ink backdrop-blur-md shadow-2xs"
-        >
-          <div className="flex items-center gap-2">
-            <span className="relative flex h-2 w-2" aria-hidden="true">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-            </span>
-            <span className="font-semibold text-amber-950 dark:text-amber-200">
-              Chế độ trải nghiệm mẫu
-            </span>
-            <span className="hidden sm:inline text-line">•</span>
-            <span className="hidden sm:inline text-muted font-normal">
-              Giao dịch demo lưu cục bộ; Xin keo/Xin xăm và yêu cầu Gemini gửi
-              qua máy chủ
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <a
-              href="/admin?demo=1"
-              className="inline-flex items-center gap-1 rounded-full border border-amber-600/35 bg-amber-500/15 hover:bg-amber-500/25 px-3 py-1 font-semibold text-amber-950 dark:text-amber-100 transition-all hover:scale-102 active:scale-98 shadow-2xs"
-            >
-              <span>Vào Cổng Admin Mẫu</span>
-            </a>
-            <button
-              type="button"
-              onClick={exitDemoMode}
-              className="inline-flex items-center gap-1 rounded-full border border-line bg-surface/80 hover:bg-surface px-2.5 py-1 text-muted hover:text-ink font-medium transition-all active:scale-98"
-              title="Thoát chế độ trải nghiệm mẫu"
-            >
-              <span>Thoát</span>
-            </button>
-          </div>
-        </aside>
-      )}
-      {/* Universal Header - tự động ẩn khi ấn đăng nhập tại LoginScreen */}
-      {!isLoginImmersive && (
+      <a href="#main-content" className="skip-to-content">
+        Chuyển đến nội dung chính
+      </a>
+      {/* Universal Header - ẩn trên các màn Auth (login, register, forgot, reset-password) */}
+      {!isLoginImmersive && !["login", "register", "forgot", "reset-password"].includes(screen) && (
         <AppHeader
+          inboxKey={sessionResolved && currentUser?.id ? currentUser.id+":"+getSessionGeneration() : undefined}
           currentScreen={screen}
           onNavigate={navigateTo}
-          demoMode={isDemoMode()}
           dark={dark}
           onToggleDark={handleToggleTheme}
           onLoginClick={() => navigateTo("login")}
+          onRegisterClick={() => navigateTo("register")}
           user={displayUser}
-          onLogout={isDemoMode() ? undefined : handleRequestLogout}
+          onLogout={handleRequestLogout}
         />
       )}
+      <NetworkStatusBanner />
 
       {/* Screen Router */}
       <div
-        className={`app-screen-outlet ${["login", "register", "forgot"].includes(screen) ? "flex-1 min-h-0 lg:overflow-hidden" : ""}`}
+        id="main-content"
+        className={`app-screen-outlet ${["login", "register", "forgot", "reset-password"].includes(screen) ? "flex-1 min-h-0 lg:overflow-hidden" : ""}`}
       >
         <div
           className={
@@ -3093,28 +3218,26 @@ export default function App() {
             />
           )}
           <div className={sidebarArea ? "app-area-layout__content" : undefined}>
-            <Suspense
-              fallback={
-                <div
-                  className="page-container max-w-7xl text-sm text-muted"
-                  role="status"
-                >
-                  Đang mở nội dung…
-                </div>
-              }
-            >
+            <Suspense fallback={<PageSkeleton />}>
               <ScreenFocus key={screen}>
                 {screen === "about" && <AboutScreen onNavigate={navigateTo} />}
 
                 {screen === "today" && (
                   <TodayScreen
-                    signal={publishedSignal}
+                    guestHome={!currentUser}
+                    accountId={currentUser?.id}
+                    memberName={currentUser?.name}
+                    currentUserEmail={currentUser?.email}
+                    onOpenFullCalendar={() => navigateTo("calendar")}
+                    signal={publishedSignal ?? savedToday?.signalSnapshot}
+                    savedMessage={Boolean(savedToday)}
                     isCheckedIn={isCheckedIn}
+                    checkInDay={recordedDay ?? undefined}
                     mood={selectedMood}
-                    isActionDone={isActionDone}
+                    isActionDone={savedToday?.actionDone ?? isActionDone}
                     onSelectMoodClick={() => navigateTo("mood")}
                     onViewSignalDetails={() =>
-                      publishedSignal
+                      savedToday ? handleOpenSavedSignal(savedToday.id) : publishedSignal
                         ? navigateTo("result", publishedSignal.id)
                         : navigateTo("mood")
                     }
@@ -3123,11 +3246,20 @@ export default function App() {
                     onGoToExperience={() => navigateTo("experience")}
                     onGoToZen={() => navigateTo("zen")}
                     onGoToXinXam={() => navigateTo("xinxam")}
+                    onGoToXinKeo={() => navigateTo("xinkeo")}
+                    onGoToAncestorAltar={() => navigateTo("ancestor-altar")}
+                    onGoToAstrology={() => navigateTo("astrology")}
+                    onGoToMembership={() => navigateTo("membership")}
                     onGoToRituals={() => navigateTo("rituals")}
                     onGoToReminders={() => navigateTo("notifications")}
                     onGoToGratitude={() => navigateTo("gratitude")}
                     onGoToCultureMap={() => navigateTo("culture-map")}
                     onGoToAbout={() => navigateTo("about")}
+                    onOpenArticle={(articleId) => navigateTo("culture-detail", articleId)}
+                    onOpenRitual={(ritualId) => navigateTo("ritual-detail", ritualId)}
+                    onOpenCalendarEvent={(eventId) => navigateTo("calendar-detail", eventId)}
+                    onRegister={() => navigateTo("register")}
+                    onLogin={() => navigateTo("login")}
                   />
                 )}
 
@@ -3140,7 +3272,7 @@ export default function App() {
                     onBackToToday={() => navigateTo("today")}
                     onSubmit={handleSubmitMood}
                     isSubmitting={isMoodSubmitting}
-                    isLoggedIn={Boolean(currentUser) || isDemoMode()}
+                    isLoggedIn={Boolean(currentUser)}
                     contextKey={selectedContextKey}
                     onChangeContext={setSelectedContextKey}
                   />
@@ -3158,7 +3290,7 @@ export default function App() {
                   <SignalResultScreen
                     journalText={journalText}
                     requestNotice={moodRequestNotice || undefined}
-                    isLoggedIn={Boolean(currentUser) || isDemoMode()}
+                    isLoggedIn={Boolean(currentUser)}
                     mood={selectedMood}
                     signal={publishedSignal}
                     isActionDone={isActionDone}
@@ -3166,6 +3298,7 @@ export default function App() {
                     onGoToCompletion={() => navigateTo("saved")}
                     onSaveToAccount={handleSaveResult}
                     onRefreshSignal={handleRefreshSignal}
+                    savePhase={currentSavePhase}
                     onGoToDiary={() => navigateTo("account")}
                     isSaved={isCurrentSignalSaved}
                     onChangeContext={(contextKey) =>
@@ -3191,7 +3324,7 @@ export default function App() {
                     </p>
                     <button
                       type="button"
-                      className="mt-5 rounded-xl bg-accent px-5 py-3 text-sm font-semibold text-white"
+                      className="mt-5 rounded-xl bg-action px-5 py-3 text-sm font-semibold text-on-action hover:bg-action-hover"
                       onClick={() => navigateTo("mood")}
                     >
                       Gửi check-in mới
@@ -3214,7 +3347,7 @@ export default function App() {
                       "Đang tải bản ghi đã lưu từ máy chủ…" && (
                       <button
                         type="button"
-                        className="mt-5 rounded-xl bg-accent px-5 py-3 text-sm font-semibold text-white"
+                        className="mt-5 rounded-xl bg-action px-5 py-3 text-sm font-semibold text-on-action hover:bg-action-hover"
                         onClick={handleCloseSavedSignal}
                       >
                         Quay lại
@@ -3225,13 +3358,18 @@ export default function App() {
 
                 {screen === "experience" && (
                   <ExperienceScreen
+                    accountId={currentUser?.id}
+                    savedWishCount={userCornerData.wishes.length}
+                    savedXamCount={userCornerData.xam.length}
                     onGoToXinXam={() => navigateTo("xinxam")}
                     onGoToWish={() => navigateTo("wish")}
                     onGoToZen={() => navigateTo("zen")}
                     onGoToGratitude={() => navigateTo("gratitude")}
                     onGoToXinKeo={() => navigateTo("xinkeo")}
+                    onGoToHoroscope={() => navigateTo("horoscope")}
                     onGoToAstrology={() => navigateTo("astrology")}
                     onGoToAncestorAltar={() => navigateTo("ancestor-altar")}
+                    onGoToMembership={() => navigateTo("membership")}
                     onGoToCulture={() => navigateTo("culture")}
                   />
                 )}
@@ -3241,10 +3379,38 @@ export default function App() {
                     key={currentUser?.email ?? "guest"}
                     currentUserEmail={currentUser?.email}
                     onBack={() => navigateTo("experience")}
-                    isLoggedIn={Boolean(currentUser) || isDemoMode()}
-                    onSaveTribute={(text) =>
-                      handleSavePrivateWish(text, "Tri ân gia tiên")
-                    }
+                    onGoToMembership={() => navigateTo("membership")}
+                    onGoToDiary={() => navigateTo("account")}
+                    savedTributes={userCornerData.wishes}
+                    isLoggedIn={Boolean(currentUser)}
+                    initialContent={tributeDraft?.text ?? pendingTribute?.content ?? ""}
+                    initialCodes={tributeDraft?.codes}
+                    initialRequestId={tributeDraft?.requestId ?? pendingTribute?.id}
+                    onDraftChange={rememberTribute}
+                    pendingSaveResult={pendingTributeSave}
+                    onSaveTribute={(text, requestId) => {
+                      const generation = getSessionGeneration();
+                      const running = tributeFlight.current;
+                      if (running && running.owner === wishOwner && running.generation === generation &&
+                          running.id === requestId) return running.promise;
+                      const controller = new AbortController();
+                      const timeout = window.setTimeout(() => controller.abort(), 20_000);
+                      const promise = handleSavePrivateWish(text, "Tri ân gia tiên", requestId, controller.signal)
+                        .then(saved => {
+                          if (!isSessionCurrent(generation) || cornerAccountScopeRef.current.version !== wishOwner) {
+                            return false;
+                          }
+                          if (saved) setAncestorDraft(old =>
+                            old?.owner === wishOwner && old.requestId === requestId ? null : old);
+                          return saved;
+                        })
+                        .finally(() => {
+                          window.clearTimeout(timeout);
+                          if (tributeFlight.current?.promise === promise) tributeFlight.current = null;
+                        });
+                      tributeFlight.current = { owner: wishOwner, generation, id: requestId, promise };
+                      return promise;
+                    }}
                   />
                 )}
 
@@ -3255,6 +3421,7 @@ export default function App() {
                       navigateTo("culture-detail", id);
                     }}
                     onGoToHome={() => navigateTo("today")}
+                    onGoToCultureMap={() => navigateTo("culture-map")}
                   />
                 )}
 
@@ -3289,8 +3456,10 @@ export default function App() {
                   screen === "sea-prayer" ||
                   screen === "southern-culture") && (
                   <RegionalExperienceScreen
-                    key={`${screen}-${currentUser?.email || "guest"}`}
+                    key={screen + ":" + wishOwner}
+                    drafts={regionalDrafts}
                     currentUserEmail={displayUser?.email}
+                    isLoggedIn={Boolean(currentUser)}
                     kind={screen as RegionalExperienceKind}
                     onNavigateRegion={(targetKind) => navigateTo(targetKind)}
                     onBack={() => {
@@ -3308,7 +3477,16 @@ export default function App() {
                         region,
                       );
                     }}
+                    onBackToCulture={() => navigateTo("culture")}
                     onGoToWish={() => navigateTo("wish")}
+                    onGoToMembership={() => navigateTo("membership")}
+                    onSaveToCorner={handleSavePrivateWish}
+                    onGoToAccount={() => navigateTo("account")}
+                    onGoToLogin={() => navigateTo("login")}
+                    onSelectArticle={(id) => {
+                      setSelectedArticleId(id);
+                      navigateTo("culture-detail", id);
+                    }}
                   />
                 )}
 
@@ -3323,6 +3501,8 @@ export default function App() {
                       navigateTo("culture-detail", id);
                     }}
                     onGoToExperience={() => navigateTo("experience")}
+                    onGoToRegionalExperience={(kind) => navigateTo(kind)}
+                    onGoToRituals={() => navigateTo("rituals")}
                     onGoToMood={() => navigateTo("mood")}
                   />
                 )}
@@ -3355,103 +3535,107 @@ export default function App() {
                         starred: false,
                       };
 
-                      if (!currentUser && !isDemoMode()) {
+                      if (!currentUser) {
                         setPendingSave({
                           type: "xam",
                           item: newXam,
+                          topic: result.topic,
                         });
 
                         navigateTo("login");
                         return false;
                       }
 
-                      let remoteItem: SavedXinXamItem;
-                      try {
-                        remoteItem = await saveXam(result);
-                      } catch {
-                        return false;
-                      }
-
-                      if (isDemoMode()) {
-                        setUserCornerData((previous) => ({
-                          ...previous,
-                          xam: [
-                            remoteItem,
-                            ...previous.xam.filter(
-                              (item) => item.id !== remoteItem.id,
-                            ),
-                          ],
-                        }));
-                        return true;
-                      }
-
-                      if (!currentUser) return false;
-
-                      const exists = userCornerData.xam.some(
-                        (item) =>
-                          Boolean(newXam.drawId) &&
-                          item.drawId === newXam.drawId,
+                      const drawId = result.drawId;
+                      if (!drawId) return false;
+                      const scope = cornerAccountScopeRef.current;
+                      const generation = getSessionGeneration();
+                      const version = xamClearVersion.current;
+                      const current = () => isSessionCurrent(generation) &&
+                        cornerAccountScopeRef.current === scope && version === xamClearVersion.current;
+                      const email = currentUser.email;
+                      return saveDrawOnce(
+                        xamSaveLocks.current, JSON.stringify([generation, scope.version, version, drawId]),
+                        drawId, current, () => saveXam(result),
+                        async remote => {
+                          const write = favoriteCacheQueueRef.current.then(async () => {
+                            if (!current()) return;
+                            const latest = userCornerDataRef.current;
+                            const updated = { ...latest, xam: mergeSavedDraw(latest.xam, remote) };
+                            setUserCornerData(updated);
+                            let cached = false;
+                            try { cached = await saveUserCornerData(email, updated); } catch {}
+                            if (!cached && current()) {
+                              try { localStorage.removeItem(getUserCornerStorageKey(email)); } catch {}
+                              toast.warning("Đã lưu quẻ trên máy chủ. Chưa thể cập nhật bản lưu trên thiết bị.");
+                            }
+                          });
+                          favoriteCacheQueueRef.current = write.catch(() => {});
+                          await write;
+                        },
                       );
-
-                      if (exists) return true;
-
-                      const updated: UserCornerData = {
-                        ...userCornerData,
-                        xam: [
-                          remoteItem,
-                          ...userCornerData.xam.filter(
-                            (item) => item.id !== remoteItem.id,
-                          ),
-                        ],
-                      };
-
-                      const saved = await saveUserCornerData(
-                        currentUser.email,
-                        updated,
-                      );
-
-                      setUserCornerData(updated);
-                      return true;
                     }}
                     onGoToLogin={() => navigateTo("login")}
                     onGoToExplore={() => navigateTo("culture")}
                     onGoToWish={() => navigateTo("wish")}
-                    isLoggedIn={Boolean(currentUser) || isDemoMode()}
+                    onGoToDiary={() => navigateTo("account")}
+                    onGoToMembership={() => navigateTo("membership")}
+                    isLoggedIn={Boolean(currentUser)}
                     savedXamList={userCornerData.xam}
                   />
                 )}
 
                 {screen === "wish" && (
                   <WishScreen
+                    key={JSON.stringify([wishOwner, currentUser?.id])}
+                    lanternOwner={currentUser ? (currentUser.id ? "member:" + currentUser.id : null) : "guest"}
+                    savedWishCount={userCornerData.wishes.length}
+                    onGoToMembership={() => navigateTo("membership")}
                     onBackToExperience={() => navigateTo("experience")}
                     onGoToDiary={() => navigateTo("account")}
                     onGoToHome={() => navigateTo("today")}
                     onGoToExplore={() => navigateTo("culture")}
-                    initialContent={
-                      pendingSave?.type === "wish"
-                        ? pendingSave.item.content
-                        : ""
-                    }
-                    initialCategory={
-                      pendingSave?.type === "wish"
-                        ? pendingSave.item.category
-                        : "Bình an"
-                    }
-                    onSaveJournal={(text, topic, requestId) =>
-                      handleSavePrivateWish(text, topic, requestId)
-                    }
-                    isLoggedIn={Boolean(currentUser) || isDemoMode()}
+                    initialContent={resumedWish?.text ?? (pendingSave?.type === "wish" && !pendingTribute && !pendingGratitude
+                      ? pendingSave.item.content : "")}
+                    initialCategory={resumedWish?.topic ?? (pendingSave?.type === "wish" && !pendingTribute && !pendingGratitude
+                      ? pendingSave.item.category : "Bình an")}
+                    initialMode={resumedWish?.mode}
+                    initialRequestId={resumedWish ? resumedWish.requestId :
+                      pendingSave?.type === "wish" && !pendingTribute && !pendingGratitude ? pendingSave.item.id : undefined}
+                    onDraftChange={rememberWish}
+                    onSaveJournal={(text, topic, requestId) => {
+                      const running = wishFlight.current;
+                      if (running?.owner === wishOwner && running.id === requestId) {
+                        return running.promise;
+                      }
+                      const promise = handleSavePrivateWish(text, topic, requestId)
+                        .then(saved => {
+                          const draft = wishDraft.current;
+                          if (saved && draft?.owner === wishOwner && draft.requestId === requestId &&
+                              draft.mode === "journal") wishDraft.current = null;
+                          return saved;
+                        })
+                        .finally(() => {
+                          if (wishFlight.current?.promise === promise) wishFlight.current = null;
+                        });
+                      wishFlight.current = { owner: wishOwner, id: requestId, promise };
+                      return promise;
+                    }}
+                    isLoggedIn={Boolean(currentUser)}
                     currentUserEmail={currentUser?.email}
                   />
                 )}
 
                 {screen === "rituals" && (
                   <RitualGuideScreen
+                    currentUserEmail={displayUser?.email}
                     onSelectRitual={(id) => {
                       setSelectedRitualId(id);
                       navigateTo("ritual-detail", id);
                     }}
                     onGoToCulture={() => navigateTo("culture")}
+                    onGoToCalendar={() => navigateTo("calendar")}
+                    onGoToAncestorAltar={() => navigateTo("ancestor-altar")}
                   />
                 )}
 
@@ -3474,8 +3658,10 @@ export default function App() {
 
                 {screen === "zen" && (
                   <ZenScreen
+                    currentUserEmail={currentUser?.email}
                     onBackToExperience={() => navigateTo("experience")}
                     onGoToHome={() => navigateTo("today")}
+                    onGoToMood={() => navigateTo("mood")}
                   />
                 )}
 
@@ -3490,12 +3676,15 @@ export default function App() {
                     onGoToCulture={() => navigateTo("culture")}
                     onGoToHome={() => navigateTo("today")}
                     onGoToGoodDays={() => navigateTo("good-days")}
+                    onGoToRituals={() => navigateTo("rituals")}
+                    onGoToLogin={() => navigateTo("login")}
                   />
                 )}
 
                 {screen === "calendar-detail" && (
                   <EventDetailScreen
                     eventId={selectedCalendarEventId}
+                    currentUserEmail={currentUser?.email}
                     onBackToCalendar={() => navigateTo("calendar")}
                     onGoToRituals={() => navigateTo("rituals")}
                     onGoToExplore={() => navigateTo("culture")}
@@ -3505,13 +3694,67 @@ export default function App() {
 
                 {screen === "gratitude" && (
                   <GratitudeScreen
+                    key={JSON.stringify([wishOwner, currentUser?.id])}
                     onBackToExperience={() => navigateTo("experience")}
                     onBackToHome={() => navigateTo("today")}
+                    onGoToDiary={() => navigateTo("account")}
+                    onGoToAncestorAltar={() => navigateTo("ancestor-altar")}
                     onGoToCulture={() => navigateTo("culture")}
                     user={currentUser}
-                    onSaveGratitude={(text) =>
-                      handleSavePrivateWish(text, "Tri ân & Tưởng niệm")
+                    savedGratitudeCount={
+                      userCornerData.wishes.filter(
+                        (item) => item.category === "Tri ân & Tưởng niệm",
+                      ).length
                     }
+                    initialContent={
+                      resumedGratitude?.text ??
+                      (pendingGratitude ? pendingGratitude.content : "")
+                    }
+                    initialSaveMode={
+                      resumedGratitude
+                        ? resumedGratitude.saveMode
+                        : Boolean(pendingGratitude)
+                    }
+                    initialRequestId={
+                      resumedGratitude
+                        ? resumedGratitude.requestId
+                        : pendingGratitude?.id
+                    }
+                    onDraftChange={rememberGratitude}
+                    onSaveGratitude={(text, requestId) => {
+                      const running = gratitudeFlight.current;
+                      if (running?.owner === wishOwner && running.id === requestId) {
+                        return running.promise;
+                      }
+                      const promise = handleSavePrivateWish(
+                        text,
+                        "Tri ân & Tưởng niệm",
+                        requestId,
+                      )
+                        .then((saved) => {
+                          const draft = gratitudeDraft.current;
+                          if (
+                            saved &&
+                            draft?.owner === wishOwner &&
+                            draft.requestId === requestId &&
+                            draft.saveMode
+                          ) {
+                            gratitudeDraft.current = null;
+                          }
+                          return saved;
+                        })
+                        .finally(() => {
+                          if (gratitudeFlight.current?.promise === promise) {
+                            gratitudeFlight.current = null;
+                          }
+                        });
+                      gratitudeFlight.current = {
+                        owner: wishOwner,
+                        id: requestId,
+                        promise,
+                      };
+                      return promise;
+                    }}
                   />
                 )}
 
@@ -3535,14 +3778,21 @@ export default function App() {
                       } else if (pendingSave?.type === "xam") {
                         navigateTo("xinxam");
                       } else if (pendingSave?.type === "wish") {
-                        navigateTo("wish");
+                        if (pendingTribute) {
+                          navigateTo("ancestor-altar");
+                        } else if (pendingSave.item.category === "Tri ân & Tưởng niệm") {
+                          navigateTo("gratitude");
+                        } else {
+                          navigateTo("wish");
+                        }
                       } else {
+                        const candidate = returnScreenRef.current;
                         const backTarget =
-                          returnScreenRef.current &&
-                          !["login", "register", "forgot"].includes(
-                            returnScreenRef.current,
-                          )
-                            ? returnScreenRef.current
+                          candidate &&
+                          !NON_RETURN_SCREENS.includes(candidate) &&
+                          !AUTH_PROTECTED_SCREENS.includes(candidate) &&
+                          !(candidate === "result" && savedRecordId)
+                            ? candidate
                             : "today";
                         returnScreenRef.current = null;
                         navigateTo(backTarget);
@@ -3584,7 +3834,7 @@ export default function App() {
                   <CompletionScreen
                     signal={publishedSignal}
                     isActionDone={isActionDone}
-                    isLoggedIn={Boolean(currentUser) || isDemoMode()}
+                    isLoggedIn={Boolean(currentUser)}
                     isSaved={isCurrentSignalSaved}
                     onGoToHome={() => navigateTo("today")}
                     onGoToAccount={() => navigateTo("account")}
@@ -3608,7 +3858,7 @@ export default function App() {
                     </p>
                     <button
                       type="button"
-                      className="mt-5 rounded-xl bg-accent px-5 py-3 text-sm font-semibold text-white"
+                      className="mt-5 rounded-xl bg-action px-5 py-3 text-sm font-semibold text-on-action hover:bg-action-hover"
                       onClick={() => navigateTo("mood")}
                     >
                       Gửi check-in
@@ -3616,6 +3866,26 @@ export default function App() {
                   </div>
                 )}
 
+                {screen === "account" && sessionResolved && currentUser && guestIssue &&
+                  guestIssue.email === currentUser.email && isSessionCurrent(guestIssue.generation) && (
+                  <section className="page-container max-w-2xl py-5">
+                    <div className="rounded-2xl border border-line bg-surface p-5 text-ink">
+                      <h2 className="font-semibold">Quẻ số {guestIssue.item.stickNumber} · {guestIssue.topic}</h2>
+                      <p role="status" className="my-3 text-sm">{guestIssue.message}</p>
+                      <details><summary className="cursor-pointer py-3">Xem lại bài thơ</summary>
+                        <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{guestIssue.item.quote}</p>
+                      </details>
+                      <div className="flex flex-wrap gap-3">
+                        {guestIssue.retry && <button type="button" onClick={retryGuest} disabled={guestIssue.busy}
+                          className="min-h-11 rounded-xl bg-action px-4 text-on-action hover:bg-action-hover disabled:opacity-60">
+                          {guestIssue.busy ? "Đang lưu…" : "Thử lưu lại"}
+                        </button>}
+                        <button type="button" disabled={guestIssue.busy} className="min-h-11 px-3"
+                          onClick={()=>setGuestIssue(null)}>Bỏ qua</button>
+                      </div>
+                    </div>
+                  </section>
+                )}
                 {screen === "account" &&
                   (!sessionResolved || (currentUser && !cornerReady)) && (
                     <div className="page-container max-w-2xl py-12 text-center">
@@ -3632,7 +3902,7 @@ export default function App() {
 
                           <button
                             type="button"
-                            className="mt-5 min-h-11 rounded-xl bg-accent px-5 py-3 text-sm font-semibold text-white"
+                            className="mt-5 min-h-11 rounded-xl bg-action px-5 py-3 text-sm font-semibold text-on-action hover:bg-action-hover"
                             onClick={() => {
                               setCornerLoadState({
                                 email: currentUser?.email ?? null,
@@ -3654,7 +3924,7 @@ export default function App() {
 
                 {screen === "account" &&
                   sessionResolved &&
-                  (!currentUser || cornerReady) && (
+                  currentUser && cornerReady && (
                     <AccountScreen
                       key={currentUser?.email ?? "guest"}
                       currentUser={displayUser}
@@ -3672,24 +3942,41 @@ export default function App() {
                       onGoToWish={() => navigateTo("wish")}
                       onGoToMood={() => navigateTo("mood")}
                       onGoToHome={() => navigateTo("today")}
+                      onOpenCultureArticle={(id) => {
+                        setSelectedArticleId(id);
+                        navigateTo("culture-detail", id);
+                      }}
+                      onOpenRitualDetail={(id) => {
+                        setSelectedRitualId(id);
+                        navigateTo("ritual-detail", id);
+                      }}
                     />
                   )}
 
                 {screen === "mood-journey" && (
                   <MoodJourneyScreen
+                    key={JSON.stringify([currentUser?.id,getSessionGeneration()])}
                     savedSignals={userCornerData.signals}
-                    isLoggedIn={Boolean(currentUser) || isDemoMode()}
+                    isLoggedIn={Boolean(currentUser)}
                     onBack={() => navigateTo("account")}
                     onGoToMood={() => navigateTo("mood")}
                     onGoToSignalResult={handleOpenSavedSignal}
+                    onGoToLogin={() => navigateTo("login")}
+                    onToggleFavorite={(id) => handleToggleFavorite("signals", id)}
+                    onDeleteSignal={handleDeleteSignal}
                   />
                 )}
 
                 {screen === "notifications" && (
                   <NotificationScreen
+                    key={currentUser?.id || 'guest'}
+                    lunarSync={lunarSync}
                     currentUserEmail={currentUser?.email}
                     onBack={() => navigateTo("account")}
                     onGoToCalendar={() => navigateTo("calendar")}
+                    onGoToLogin={() => navigateTo("login")}
+                    onGoToSettings={() => navigateTo("settings")}
+                    onGoToGoodDays={() => navigateTo("good-days")}
                   />
                 )}
 
@@ -3697,7 +3984,9 @@ export default function App() {
                   <XinKeoScreen
                     key={`${currentUser?.email || "guest"}:${xinKeoDrawId || "standalone"}`}
                     drawId={xinKeoDrawId}
-                    isLoggedIn={Boolean(currentUser) || isDemoMode()}
+                    onGoToLogin={() => navigateTo("login")}
+                    onGoToMembership={() => navigateTo("membership")}
+                    isLoggedIn={Boolean(currentUser)}
                     onBackToExperience={() => navigateTo("experience")}
                     onGoToCulture={() => navigateTo("culture")}
                     onGoToHome={() => navigateTo("today")}
@@ -3706,6 +3995,9 @@ export default function App() {
 
                 {screen === "good-days" && (
                   <GoodDayScreen
+                    key={wishOwner}
+                    currentUserEmail={currentUser?.email}
+                    onGoToLogin={() => navigateTo("login")}
                     onBackToCulture={() => navigateTo("culture")}
                     onGoToHome={() => navigateTo("today")}
                     onGoToCalendar={() => navigateTo("calendar")}
@@ -3737,16 +4029,20 @@ export default function App() {
                   <MembershipScreen
                     currentUserEmail={currentUser?.email}
                     onBackToHome={() => navigateTo("today")}
+                    onGoToAccount={() => navigateTo("account")}
                     onGoToExperience={() => navigateTo("experience")}
                     onGoToLogin={() => navigateTo("login")}
                   />
                 )}
 
-                {screen === "settings" && (
+                {screen === "settings" && currentUser && (
                   <SettingsScreen
+                    key={currentUser?.email}
+                    onSecurityComplete={handleSecurityComplete}
                     onBackToAccount={() => navigateTo("account")}
                     onGoToHome={() => navigateTo("today")}
                     themePreference={themePreference}
+                    savingTheme={savingThemeFor === getSessionGeneration()}
                     onChangeTheme={handleChangeTheme}
                     selectedTopics={selectedTopics}
                     onChangeTopics={handleSaveTopics}
@@ -3755,36 +4051,84 @@ export default function App() {
                     user={displayUser}
                     onUpdateProfile={handleUpdateProfile}
                     onLogout={handleRequestLogout}
-                    onClearAllLocalData={async () => {
-                      if (isDemoMode()) {
-                        clearDemoValues();
+                    onClearPersonalContent={async (localOnly) => {
+                      if (!currentUser) return "failed";
+                      const generation = getSessionGeneration();
+                      if (!localOnly) {
+                        try {
+                          await apiRequest("/users/me/personal-content", { method: "DELETE" });
+                        } catch {
+                          return "failed";
+                        }
+                      }
+                      if (!isSessionCurrent(generation)) return "failed";
+                      setGuestIssue(null);
+                      xamClearVersion.current++;
+                      moodTurn.reset();
+                      saveGuard.reset();
+                      resultSaveKeyRef.current = null;
+                      activeResultIdempotencyKeyRef.current = null;
+                      setPendingMoodCheckInId(null);
+                      if (!localOnly) {
                         setUserCornerData({ signals: [], xam: [], wishes: [] });
-                        setDemoProfileName("An Nhiên");
-                        setUserSettings(DEFAULT_USER_SETTINGS);
-                        setSelectedTopics([]);
+                        setOpenedSavedSignal(null);
                         setJournalText("");
                         setPendingSave(null);
-                        return true;
+                        setIsCheckedIn(false);
                       }
-                      if (!currentUser) return false;
                       try {
-                        await apiRequest("/users/me/personal-content", {
-                          method: "DELETE",
-                        });
-                      } catch {
-                        return false;
-                      }
-                      setUserCornerData({ signals: [], xam: [], wishes: [] });
-                      setOpenedSavedSignal(null);
-                      setJournalText("");
-                      setPendingSave(null);
-                      setIsCheckedIn(false);
-                      try {
+                        const consentCleared = !currentUser.id || setProductAnalyticsConsent(false);
                         clearPersonalStorage(currentUser.email);
+                        if (!consentCleared) return "local";
+                        return "done";
                       } catch {
-                        return false;
+                        return "local";
                       }
-                      return true;
+                    }}
+                    onDeleteAccount={async (payload) => {
+                      if (!currentUser) return { ok: false, error: "Bạn chưa đăng nhập." };
+                      const email = currentUser.email;
+                      const deleteGeneration = getSessionGeneration();
+                      try {
+                        await apiRequest("/users/me", {
+                          method: "DELETE",
+                          body: JSON.stringify(payload),
+                        });
+                      } catch (err) {
+                        return {
+                          ok: false,
+                          error:
+                            err instanceof Error
+                              ? err.message
+                              : "Không thể xóa tài khoản lúc này.",
+                        };
+                      }
+                      if (!isSessionCurrent(deleteGeneration)) {
+                        return { ok: true };
+                      }
+                      try {
+                        setProductAnalyticsConsent(false);
+                        clearPersonalStorage(email);
+                      } catch {
+                        // Browser storage cleanup is best-effort after server deletion succeeds.
+                      }
+                      beginSessionTransition();
+                      setAccessToken(null);
+                      clearStoredUser();
+                      window.dispatchEvent(new CustomEvent("tltl:local-session", { detail: "logout" }));
+                      finishLogout(
+                        { serverRevoked: true, pushDetached: true },
+                        "Tài khoản và toàn bộ dữ liệu liên quan đã được xóa vĩnh viễn.",
+                      );
+                      const postGeneration = getSessionGeneration();
+                      void import("./data/pushService")
+                        .then((service) =>
+                          isSessionCurrent(postGeneration)
+                            ? service.detachDevicePushForLogout(true)
+                            : true,
+                        )
+                        .catch(() => false);
+                      return { ok: true };
                     }}
                   />
                 )}
@@ -3794,9 +4138,9 @@ export default function App() {
         </div>
       </div>
 
-      {/* Universal Footer - Ẩn trên các màn Auth (login, register, forgot) */}
-      {!["login", "register", "forgot"].includes(screen) && (
-        <AppFooter onNavigate={navigateTo} compactDemo={false} />
+      {/* Universal Footer - Ẩn trên các màn Auth (login, register, forgot, reset-password) */}
+      {!["login", "register", "forgot", "reset-password"].includes(screen) && (
+        <AppFooter onNavigate={navigateTo} />
       )}
 
       <SavedSignalDialog
@@ -3809,7 +4153,6 @@ export default function App() {
         onConfirm={handleConfirmLogout}
         onCancel={handleCancelLogout}
       />
-      <DemoPremiumPurchaseDialogHost />
       <ToastContainer />
     </div>
   );

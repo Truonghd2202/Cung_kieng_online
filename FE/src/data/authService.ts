@@ -1,9 +1,9 @@
 import { ApiError, apiRequest, beginSessionTransition, getSessionGeneration, isSessionCurrent, refreshAccessTokenState, setAccessToken } from "../lib/api";
-import { isDemoMode } from "./demoMode";
 import { trackProductEvent } from "./productAnalytics";
 import { safeAuthErrorMessage } from "./authErrorCopy";
 
 export interface UserProfile {
+  id?: string;
   name: string;
   email: string;
   role?: string;
@@ -29,6 +29,7 @@ export interface AuthResult {
 }
 
 export interface RegistrationResult {
+  deliveryFailed?: boolean;
   success: boolean;
   email: string;
   error?: string;
@@ -47,6 +48,7 @@ const SESSION_ACTIVE_KEY = "tltl-session-active";
 
 function toProfile(user: ApiUser): UserProfile {
   return {
+    id: user.id,
     name: user.fullName,
     email: user.email.trim().toLowerCase(),
     role: user.role,
@@ -62,7 +64,7 @@ export function parseStoredProfile(value: unknown): UserProfile | null {
   const email = record.email.trim().toLowerCase();
   const role = typeof record.role === "string" ? record.role : undefined;
   if (!name || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
-  return { name, email, role };
+  return { name, email, role, ...(typeof record.id === "string" && record.id ? { id: record.id } : {}) };
 }
 
 export function isRememberedSession(): boolean {
@@ -106,6 +108,7 @@ export function saveStoredProfile(user: UserProfile, rememberMe?: boolean): bool
 
   try {
     if (shouldRemember) {
+      sessionStorage.removeItem(CURRENT_USER_STORAGE_KEY);
       localStorage.setItem(CURRENT_USER_STORAGE_KEY, JSON.stringify(profile));
       localStorage.setItem(REMEMBER_ME_STORAGE_KEY, "true");
     } else {
@@ -153,6 +156,7 @@ export async function loginAccount(email?: string, password?: string, rememberMe
     setAccessToken(data.accessToken);
     const user = toProfile(data.user);
     saveStoredProfile(user, rememberMe);
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("tltl:local-session", { detail: "login" }));
     return { success: true, user };
   } catch (error) {
     return { success: false, user: fallback, error: authError(error), errorCode: authErrorCode(error) };
@@ -172,6 +176,7 @@ export async function loginWithGoogle(credential: string, rememberMe = false): P
     setAccessToken(data.accessToken);
     const user = toProfile(data.user);
     saveStoredProfile(user, rememberMe);
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("tltl:local-session", { detail: "login" }));
     return { success: true, user };
   } catch (error) {
     return { success: false, user: fallback, error: authError(error) };
@@ -192,6 +197,13 @@ export async function registerAccount(
     });
     return { success: true, email: data.email || normalizedEmail };
   } catch (error) {
+    if (error instanceof ApiError && error.status === 503 &&
+        authErrorCode(error) === "VERIFICATION_DELIVERY_FAILED") {
+      return { success: false, email: normalizedEmail, deliveryFailed: true };
+    }
+    if (error instanceof ApiError && error.status === 409) {
+      return { success: false, email: normalizedEmail, error: "Email đã được đăng ký. Hãy đăng nhập bằng mật khẩu đã tạo để tiếp tục xác minh nếu cần." };
+    }
     return { success: false, email: normalizedEmail, error: authError(error) };
   }
 }
@@ -217,7 +229,7 @@ export async function verifyEmailCode(email: string, code: string): Promise<Emai
   }
 }
 
-export async function verifyRegistrationEmail(email: string, code: string, password: string): Promise<AuthResult> {
+export async function verifyRegistrationEmail(email: string, code: string, password: string, rememberMe = false): Promise<AuthResult> {
   const verification = await verifyEmailCode(email, code);
   if (!verification.success) {
     return {
@@ -227,7 +239,7 @@ export async function verifyRegistrationEmail(email: string, code: string, passw
       errorCode: verification.errorCode,
     };
   }
-  return loginAccount(verification.email, password, true);
+  return loginAccount(verification.email, password, rememberMe);
 }
 
 export type RestoreSessionResult =
@@ -245,17 +257,14 @@ export function restoreSession(): Promise<RestoreSessionResult> {
 
   const promise = restoreSessionFor(session);
   restoreRequest = { session, promise };
-  void promise.finally(() => {
+  const release = () => {
     if (restoreRequest?.promise === promise) restoreRequest = null;
-  });
+  };
+  void promise.then(release, release);
   return promise;
 }
 
 async function restoreSessionFor(session: number): Promise<RestoreSessionResult> {
-  if (isDemoMode()) {
-    if (isSessionCurrent(session)) setAccessToken(null);
-    return { status: "anonymous", user: null };
-  }
   const stored = loadStoredUser();
   if (!stored) {
     // Phiên không được ghi nhớ hoặc trình duyệt vừa mở lại: xóa token dở dang
@@ -267,6 +276,9 @@ async function restoreSessionFor(session: number): Promise<RestoreSessionResult>
   if (!isSessionCurrent(session)) return { status: "anonymous", user: null };
   if (refreshed.status === "invalid") {
     clearStoredUser();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("tltl:local-session", { detail: "logout" }));
+    }
     return { status: "anonymous", user: null };
   }
   if (refreshed.status === "unavailable") {
@@ -277,12 +289,16 @@ async function restoreSessionFor(session: number): Promise<RestoreSessionResult>
     const user = await apiRequest<ApiUser>("/auth/me");
     if (!isSessionCurrent(session)) return { status: "anonymous", user: null };
     const profile = toProfile(user);
+    if ((stored.id && stored.id !== profile.id) || stored.email !== profile.email) {
+      setAccessToken(null);
+      return { status: "anonymous", user: null };
+    }
     saveStoredProfile(profile);
     return { status: "authenticated", user: profile };
   } catch (error) {
     if (!isSessionCurrent(session)) return { status: "anonymous", user: null };
     setAccessToken(null);
-    if (!(error instanceof ApiError) || error.status === 0 || error.status >= 500) {
+    if (!(error instanceof ApiError) || (error.status !== 401 && error.status !== 403)) {
       return { status: "unavailable", user: null, message: authError(error) };
     }
     clearStoredUser();
@@ -291,6 +307,7 @@ async function restoreSessionFor(session: number): Promise<RestoreSessionResult>
 }
 
 export async function logoutAccount(): Promise<{
+  completedGeneration?: number;
   serverRevoked: boolean;
   pushDetached: boolean;
 }> {
@@ -306,6 +323,7 @@ export async function logoutAccount(): Promise<{
       pushDetached,
     };
   }
+  let completedGeneration: number | undefined;
   let serverRevoked = false;
   try {
     await apiRequest<never>("/auth/logout", { method: "POST" });
@@ -314,11 +332,13 @@ export async function logoutAccount(): Promise<{
     // The local session is still cleared in finally; report that server revocation was not confirmed.
   } finally {
     if (isSessionCurrent(session)) {
-      beginSessionTransition();
+      completedGeneration = beginSessionTransition();
       clearStoredUser();
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("tltl:local-session", { detail: "logout" }));
     }
   }
   return {
+    completedGeneration,
     serverRevoked,
     pushDetached,
   };

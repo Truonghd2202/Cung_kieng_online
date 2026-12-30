@@ -1,16 +1,10 @@
-import React, { useState, useEffect } from "react";
 import type { useJadeDecoration } from "../hooks/useJadeDecoration";
-import { isDemoMode } from "../data/demoMode";
-import { DemoCommercePurchaseDialog, type DemoPurchasableSku } from "./DemoCommercePurchaseDialog";
-import { loadDemoCommerceState, type DemoCommerceState } from "../data/demoCommerceService";
 import {
   Utensils,
   RotateCcw,
-  CheckCircle2,
   Check,
-  Plus,
   Sparkles,
-  ChevronDown,
+  ShoppingBag,
 } from "lucide-react";
 
 export interface OfferingCardItem {
@@ -19,9 +13,6 @@ export interface OfferingCardItem {
   subtitle: string;
   category: "main" | "decoration";
   description: string;
-  priceVnd: number;
-  unitLabel: string;
-  sku: DemoPurchasableSku;
 }
 
 // Bộ icon vector đồng nhất phong cách mỹ thuật tâm linh truyền thống
@@ -330,9 +321,6 @@ export const MAIN_OFFERING_CATALOG: OfferingCardItem[] = [
     category: "main",
     description:
       "Gà trống thiến luộc vàng óng ngậm hoa hồng, bày trang nghiêm ở tiền bái bên trái.",
-    priceVnd: 10000,
-    unitLabel: "mâm",
-    sku: "VIRTUAL_CHICKEN",
   },
   {
     code: "STICKY_RICE",
@@ -341,9 +329,6 @@ export const MAIN_OFFERING_CATALOG: OfferingCardItem[] = [
     category: "main",
     description:
       "Đĩa xôi gấc tạo hình hoa mai đỏ thắm, điểm nhụy vàng, đặt trang trọng trên bàn thờ.",
-    priceVnd: 6000,
-    unitLabel: "đĩa",
-    sku: "OFFERING_STICKY_RICE",
   },
   {
     code: "WATERMELON",
@@ -352,9 +337,6 @@ export const MAIN_OFFERING_CATALOG: OfferingCardItem[] = [
     category: "main",
     description:
       "Cặp dưa hấu xanh mướt khắc chữ Tài Lộc trên đế gỗ trang nghiêm.",
-    priceVnd: 8000,
-    unitLabel: "cặp",
-    sku: "OFFERING_WATERMELON",
   },
   {
     code: "FRUIT_PLATE",
@@ -363,9 +345,6 @@ export const MAIN_OFFERING_CATALOG: OfferingCardItem[] = [
     category: "main",
     description:
       "Mâm ngũ quả tươi ngon đủ sắc thái, biểu trưng ngũ hành sung túc hai bên bàn thờ.",
-    priceVnd: 10000,
-    unitLabel: "mâm",
-    sku: "OFFERING_FRUIT_PLATE",
   },
 ];
 
@@ -374,64 +353,37 @@ export const DECORATION_CATALOG: OfferingCardItem[] = [];
 
 export function JadeDecorationControl({
   state,
-  allowDemoChickenOffering = false,
   selectedCodes = [],
   onToggleCode,
   placedCodes = [],
   onClearPlaced,
+  isLoggedIn = false,
+  onGoToShop,
 }: {
   state: ReturnType<typeof useJadeDecoration>;
-  allowDemoChickenOffering?: boolean;
   selectedCodes?: string[];
   onToggleCode?: (code: string) => void;
   placedCodes?: string[];
   onClearPlaced?: () => void;
+  isLoggedIn?: boolean;
+  onGoToShop?: () => void;
 }) {
-  const [purchaseConfig, setPurchaseConfig] = useState<{
-    sku: DemoPurchasableSku;
-    showAll: boolean;
-  } | null>(null);
-  const [commerceState, setCommerceState] = useState(() =>
-    isDemoMode() ? loadDemoCommerceState() : null
+  const hasBoiledChicken = state.items.some(
+    (item) => item.code === "BOILED_CHICKEN" && item.quantity > 0,
   );
 
-  useEffect(() => {
-    if (!isDemoMode()) return;
-    const updateCommerce = () => setCommerceState(loadDemoCommerceState());
-    window.addEventListener("tltl-demo-inventory-change", updateCommerce);
-    return () =>
-      window.removeEventListener("tltl-demo-inventory-change", updateCommerce);
-  }, []);
-
-  const getOfferingStock = (sku: DemoPurchasableSku) => {
-    if (!isDemoMode() || !commerceState) return 99;
-    switch (sku) {
-      case "VIRTUAL_CHICKEN":
-        return commerceState.inventory.virtualChickens ?? 0;
-      case "OFFERING_STICKY_RICE":
-        return commerceState.inventory.stickyRice ?? 0;
-      case "OFFERING_WATERMELON":
-        return commerceState.inventory.watermelons ?? 0;
-      case "OFFERING_FRUIT_PLATE":
-        return commerceState.inventory.fruitPlates ?? 0;
-      default:
-        return 0;
-    }
-  };
-
   const isOfferingAvailable = (item: OfferingCardItem) => {
-    if (isDemoMode()) {
-      return getOfferingStock(item.sku) > 0;
+    if (
+      onToggleCode &&
+      ["STICKY_RICE", "WATERMELON", "FRUIT_PLATE"].includes(item.code)
+    ) {
+      return true;
     }
-    return state.items.some((i) => i.code === item.code);
+    return state.items.some((i) => i.code === item.code && i.quantity > 0);
   };
 
   const handleCardClick = (item: OfferingCardItem) => {
-    // Nếu chưa thỉnh vật phẩm (kho = 0), bấm vào thẻ (hoặc dấu +) sẽ mở mua ĐÚNG món đó thôi
-    if (!isOfferingAvailable(item)) {
-      setPurchaseConfig({ sku: item.sku, showAll: false });
-      return;
-    }
+    if (!isOfferingAvailable(item)) return;
 
     if (onToggleCode) {
       onToggleCode(item.code);
@@ -440,12 +392,11 @@ export function JadeDecorationControl({
     }
   };
 
-  const renderOfferingCard = (item: OfferingCardItem, isGrid = true) => {
+  const renderOfferingCard = (item: OfferingCardItem) => {
     const isPlaced = placedCodes.includes(item.code);
     const isSelected = onToggleCode
       ? selectedCodes.includes(item.code)
       : state.selected === item.code;
-    const stock = getOfferingStock(item.sku);
     const available = isOfferingAvailable(item);
 
     return (
@@ -453,81 +404,59 @@ export function JadeDecorationControl({
         key={item.code}
         type="button"
         onClick={() => handleCardClick(item)}
-        disabled={state.loading || state.busy}
-        className={`group relative w-full text-left rounded-xl transition-all duration-200 cursor-pointer flex items-center justify-between gap-2 p-2.5 sm:p-3 min-h-[62px] border ${
+        aria-pressed={isSelected}
+        disabled={!available || state.loading || state.busy}
+        className={`altar-offering-card ${
           isSelected
-            ? "border-amber-600 bg-amber-500/[0.09] shadow-xs ring-1 ring-amber-600/40"
+            ? "altar-offering-card--selected"
             : isPlaced
-              ? "border-emerald-600/40 bg-emerald-500/[0.04]"
+              ? "altar-offering-card--placed"
               : !available
-                ? "border-line bg-surface-soft/40 hover:bg-surface hover:border-amber-600/40 opacity-90 hover:opacity-100"
-                : "border-line bg-surface-soft/60 hover:bg-surface hover:border-amber-600/40"
+                ? "altar-offering-card--locked"
+                : ""
         }`}
       >
-        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-          {/* Unified Vector Thumbnail */}
-          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg shrink-0 overflow-hidden border border-line/80 bg-surface flex items-center justify-center p-1 group-hover:border-amber-600/40 transition-colors shadow-2xs">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1 pr-4">
+          <div className="w-9 h-9 rounded-lg shrink-0 overflow-hidden border border-line/80 bg-surface flex items-center justify-center p-1">
             <OfferingVectorIcon code={item.code} />
           </div>
 
-          {/* Name & Subtitle & Price & Owned Stock */}
-          <div className={`min-w-0 flex-1 ${isGrid ? "pr-4" : ""}`}>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <h4 className="text-xs sm:text-[13px] font-bold text-ink whitespace-normal break-words leading-snug font-serif">
-                {item.name}
-              </h4>
-              <span className="font-mono font-bold text-[10px] text-amber-800 dark:text-amber-300 bg-amber-500/12 border border-amber-500/25 px-1.5 py-0.2 rounded shrink-0">
-                {item.priceVnd.toLocaleString("vi-VN")}đ
-              </span>
-              {isDemoMode() && (
-                available ? (
-                  <span
-                    className="font-mono text-[9px] font-semibold text-emerald-800 dark:text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-1 py-0.2 rounded shrink-0"
-                    title={`Có sẵn ${stock} ${item.unitLabel} trong kho`}
-                  >
-                    Có: {stock}
-                  </span>
-                ) : (
-                  <span
-                    className="text-[9px] font-medium text-stone-500 dark:text-stone-400 bg-stone-500/10 border border-stone-500/20 px-1.5 py-0.2 rounded shrink-0"
-                    title="Chưa có trong kho — Bấm vào để thỉnh"
-                  >
-                    Chưa có
-                  </span>
-                )
-              )}
-            </div>
-            <div className="flex items-center gap-1 mt-1">
-              <p className="text-[10px] sm:text-[11px] text-muted whitespace-normal break-words leading-snug truncate">
-                {item.subtitle}
-              </p>
-            </div>
+          <div className="min-w-0 flex-1">
+            <span className="block text-xs sm:text-[13px] font-semibold text-ink whitespace-normal break-words leading-snug font-serif">
+              {item.name}
+            </span>
+            <span className="mt-0.5 block text-[11px] text-muted leading-snug truncate">
+              {state.loading
+                ? "Đang tải…"
+                : available
+                  ? item.subtitle
+                  : "Chưa có trong kho"}
+            </span>
           </div>
         </div>
 
-        {/* Status Indicator: Top-right circle */}
         <div className="absolute top-2.5 right-2.5 flex items-center">
           {isPlaced ? (
             <span
-              className="w-4 h-4 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-2xs"
+              className="w-4 h-4 rounded-full bg-emerald-600 text-white flex items-center justify-center"
               title="Đã bày lễ vật"
             >
-              <Check className="w-2.5 h-2.5 stroke-[3]" />
+              <Check className="w-2.5 h-2.5 stroke-[3]" aria-hidden="true" />
             </span>
           ) : isSelected ? (
             <span
-              className="w-4 h-4 rounded-full bg-amber-600 text-white flex items-center justify-center shadow-2xs ring-2 ring-amber-600/20"
+              className="w-4 h-4 rounded-full bg-accent text-white flex items-center justify-center"
               title="Đang xem trước trên bàn thờ"
             >
-              <Check className="w-2.5 h-2.5 stroke-[3]" />
+              <Check className="w-2.5 h-2.5 stroke-[3]" aria-hidden="true" />
             </span>
           ) : !available ? (
             <span
-              className="w-3.5 h-3.5 rounded-full border border-dashed border-stone-300 dark:border-stone-600 group-hover:border-amber-500/60 transition-colors"
-              title="Chưa có trong kho — Bấm để thỉnh"
+              className="w-3.5 h-3.5 rounded-full border border-dashed border-muted/60"
+              title="Chưa có trong kho"
             />
           ) : (
-            <span className="w-3.5 h-3.5 rounded-full border border-stone-300 dark:border-stone-600 group-hover:border-amber-500/50 transition-colors" />
+            <span className="w-3.5 h-3.5 rounded-full border border-line" />
           )}
         </div>
       </button>
@@ -535,75 +464,85 @@ export function JadeDecorationControl({
   };
 
   return (
-    <div className="rounded-2xl border border-line bg-surface/95 p-3 sm:p-3.5 shadow-xs space-y-2.5">
+    <div className="altar-panel space-y-3">
       {/* Header bar */}
-      <div className="flex items-center justify-between gap-2 border-b border-line/60 pb-1.5">
-        <label className="text-xs sm:text-sm font-bold tracking-wide text-ink font-serif flex items-center gap-1.5">
-          <Utensils className="w-3.5 h-3.5 text-accent" />
-          <span>1. Chọn lễ vật dâng kính</span>
-        </label>
+      <div className="flex items-center justify-between gap-2 border-b border-line/70 pb-2">
+        <span className="flex items-center gap-1.5 font-display text-sm font-semibold text-ink">
+          <Utensils className="w-4 h-4 text-accent" aria-hidden="true" />
+          <span>Chọn lễ vật dâng kính</span>
+        </span>
 
-        <span className="text-[10px] font-medium text-muted bg-surface-soft px-2 py-0.5 rounded-full border border-line">
-          Đã chọn: {selectedCodes.length} / {MAIN_OFFERING_CATALOG.length}
+        <span className="text-[11px] font-medium text-muted bg-surface-soft px-2.5 py-0.5 rounded-full border border-line tabular-nums">
+          {selectedCodes.length}/{MAIN_OFFERING_CATALOG.length} (tuỳ chọn)
         </span>
       </div>
 
       {/* Main Offerings 2x2 Grid */}
-      <div>
-        <div className="text-[10px] font-medium text-muted mb-1.5">
-          Bốn lễ vật truyền thống trên mặt bàn thờ:
+      <div className="space-y-2">
+        <div className="text-[11px] text-muted leading-relaxed">
+          {onToggleCode
+            ? "Xôi, dưa hấu và trái cây có thể bày ngay. Bạn cũng có thể để bàn thờ thanh tịnh và chỉ thắp hương."
+            : "Lễ vật trên bàn thờ"}
+          {onToggleCode && state.error && (
+            <div role="alert" className="mt-1.5 text-xs text-ink">
+              {state.error}{" "}
+              <button
+                type="button"
+                disabled={state.busy || state.loading}
+                onClick={state.retry}
+                className="font-semibold text-accent underline cursor-pointer"
+              >
+                Tải lại kho
+              </button>
+            </div>
+          )}
         </div>
-        <div className="grid grid-cols-2 gap-1.5 sm:gap-2">
-          {MAIN_OFFERING_CATALOG.map((item) => renderOfferingCard(item, true))}
+
+        <div className="grid grid-cols-2 gap-2">
+          {MAIN_OFFERING_CATALOG.map((item) => renderOfferingCard(item))}
         </div>
+
+        {onToggleCode && !state.loading && !hasBoiledChicken && onGoToShop && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface-soft/50 px-3 py-2 text-xs text-muted">
+            <span>
+              {isLoggedIn
+                ? "Đĩa gà luộc cần có trong kho vật phẩm."
+                : "Đĩa gà luộc là vật phẩm trong Cửa hàng."}
+            </span>
+            <button
+              type="button"
+              onClick={onGoToShop}
+              className="tltl-btn-secondary min-h-9 px-3 text-xs shrink-0"
+            >
+              <ShoppingBag className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Mở Cửa hàng</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Footer Instructions & Reset Altar Button */}
-      <div className="pt-2.5 border-t border-line/60 flex items-center justify-between gap-2">
-        <div className="text-[11px] text-stone-500 dark:text-stone-400 flex items-center gap-1.5 min-w-0">
-          <Sparkles className="w-3.5 h-3.5 text-amber-600/70 shrink-0" />
+      <div className="pt-2.5 border-t border-line/70 flex items-center justify-between gap-2">
+        <div className="text-xs text-muted flex items-center gap-1.5 min-w-0">
+          <Sparkles className="w-3.5 h-3.5 text-accent shrink-0" aria-hidden="true" />
           <span className="truncate">Dâng lễ thành tâm</span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {isDemoMode() && allowDemoChickenOffering && (
-            <button
-              type="button"
-              onClick={() => setPurchaseConfig({ sku: "OFFERING_COMBO_FULL", showAll: true })}
-              className="group relative inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-gradient-to-r from-red-800 via-amber-800 to-amber-700 px-3.5 py-1.5 text-xs font-semibold text-amber-50 shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:from-red-700 hover:to-amber-600 hover:shadow-sm active:translate-y-0 active:scale-[0.98] cursor-pointer"
-              title="Thỉnh lễ vật dâng cúng tổ tiên (Combo trọn gói hoặc từng món)"
-            >
-              <div className="w-4 h-4 rounded-full bg-white/20 flex items-center justify-center transition-transform duration-200 group-hover:rotate-90">
-                <Plus className="w-3 h-3 text-amber-100" />
-              </div>
-              <span className="tracking-wide">Thỉnh lễ</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            disabled={state.loading || state.busy}
-            onClick={onClearPlaced}
-            className="group inline-flex items-center gap-1.5 rounded-xl border border-amber-600/30 bg-gradient-to-b from-amber-50/80 via-white to-amber-100/40 dark:from-stone-800 dark:to-stone-900 px-3 py-1.5 text-xs font-semibold text-amber-950 dark:text-amber-100 shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:border-amber-600/60 hover:bg-amber-100/50 hover:shadow-sm active:translate-y-0 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-600/40 disabled:pointer-events-none disabled:opacity-50 cursor-pointer"
-            title="Đặt lại bàn thờ về thanh tịnh"
-          >
-            <RotateCcw className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400 transition-transform duration-300 group-hover:-rotate-90" />
-            <span className="tracking-wide">Làm mới</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          disabled={
+            state.loading ||
+            state.busy ||
+            (selectedCodes.length === 0 && placedCodes.length === 0)
+          }
+          onClick={onClearPlaced}
+          className="tltl-btn-secondary min-h-9 px-3 text-xs shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+          title="Đặt lại bàn thờ về thanh tịnh"
+        >
+          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Làm mới</span>
+        </button>
       </div>
-
-      {purchaseConfig && isDemoMode() && (
-        <DemoCommercePurchaseDialog
-          sku={purchaseConfig.sku}
-          showAll={purchaseConfig.showAll}
-          onClose={() => setPurchaseConfig(null)}
-          onPurchaseComplete={(newCommerceState) => {
-            setCommerceState(newCommerceState);
-            state.syncDemoCommerceState(newCommerceState);
-          }}
-        />
-      )}
     </div>
   );
 }

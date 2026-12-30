@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../lib/api";
-import { isDemoMode } from "../data/demoMode";
-import { consumeDemoInventory, loadDemoCommerceState, type DemoCommerceState } from "../data/demoCommerceService";
 import type {
   DecorationId,
 } from "../components/createDigitalDecoration";
@@ -30,6 +28,24 @@ function isDecorationCode(value: string): value is ItemCode {
   return Object.hasOwn(sceneIds, value);
 }
 
+async function inventoryRequest<T>(scope: AbortController, path: string, init: RequestInit = {}) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (scope.signal.aborted) throw new Error("Phiên đã kết thúc.");
+  scope.signal.addEventListener("abort", cancel);
+  const timer = window.setTimeout(cancel, 20_000);
+  try {
+    const stopped = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener("abort", () =>
+        reject(new Error("Chưa nhận được xác nhận. Hãy tải lại kho để kiểm tra.")), { once: true });
+    });
+    return await Promise.race([stopped, apiRequest<T>(path, { ...init, signal: controller.signal })]);
+  } finally {
+    window.clearTimeout(timer);
+    scope.signal.removeEventListener("abort", cancel);
+  }
+}
+
 // Giữ tên hook để giảm số vị trí cần đổi import.
 export function useJadeDecoration(email?: string) {
   const [items, setItems] = useState<InventoryItem[]>([]);
@@ -38,24 +54,34 @@ export function useJadeDecoration(email?: string) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
-  const [virtualChickenStock, setVirtualChickenStock] = useState(() => isDemoMode() ? loadDemoCommerceState().inventory.virtualChickens : 0);
 
+  const scopeRef = useRef<AbortController | null>(null);
   const versionRef = useRef(0);
   const lockRef = useRef(false);
 
   useEffect(() => {
+    if (!email) return;
+    const handleCommerceUpdated = () => setReload((value) => value + 1);
+    window.addEventListener("tltl:commerce-updated", handleCommerceUpdated);
+    return () => {
+      window.removeEventListener("tltl:commerce-updated", handleCommerceUpdated);
+    };
+  }, [email]);
+
+  useEffect(() => {
     const version = ++versionRef.current;
 
+    const scope = new AbortController();
+    scopeRef.current = scope;
     setItems([]);
     setSelected(null);
     setError("");
     setBusy(false);
     lockRef.current = false;
-    setLoading(Boolean(email) || isDemoMode());
-    if (isDemoMode()) setVirtualChickenStock(loadDemoCommerceState().inventory.virtualChickens);
+    setLoading(Boolean(email));
 
-    if (email || isDemoMode()) {
-      void apiRequest<{ items: InventoryItem[] }>("/inventory")
+    if (email) {
+      void inventoryRequest<{ items: InventoryItem[] }>(scope, "/inventory")
         .then((result) => {
           if (version !== versionRef.current) return;
 
@@ -89,19 +115,15 @@ export function useJadeDecoration(email?: string) {
 
     return () => {
       versionRef.current += 1;
+      scopeRef.current = null;
+      scope.abort();
     };
   }, [email, reload]);
 
-  useEffect(() => {
-    if (!isDemoMode()) return;
-    const refreshDemoStock = () => setVirtualChickenStock(loadDemoCommerceState().inventory.virtualChickens);
-    window.addEventListener("tltl-demo-inventory-change", refreshDemoStock);
-    return () => window.removeEventListener("tltl-demo-inventory-change", refreshDemoStock);
-  }, []);
-
   const change = async (itemCode: string) => {
-    if ((!email && !isDemoMode()) || loading || lockRef.current) return;
-    if (itemCode && !isDecorationCode(itemCode)) return;
+    const scope = scopeRef.current;
+    if (!scope || !email || loading || lockRef.current) return false;
+    if (itemCode && !isDecorationCode(itemCode)) return false;
 
     const version = versionRef.current;
 
@@ -110,18 +132,21 @@ export function useJadeDecoration(email?: string) {
     setError("");
 
     try {
-      const result = await apiRequest<{
+      const result = await inventoryRequest<{
         itemCode: ItemCode | null;
-      }>("/inventory/decoration", {
+      }>(scope, "/inventory/decoration", {
         method: "POST",
         body: JSON.stringify({
           itemCode: itemCode || null,
         }),
       });
 
-      if (version === versionRef.current) {
-        setSelected(result.itemCode);
+      if (version !== versionRef.current) return false;
+      if (result?.itemCode !== (itemCode || null)) {
+        throw new Error("Chưa xác nhận được vật phẩm đã chọn.");
       }
+      setSelected(result.itemCode);
+      return true;
     } catch (cause) {
       if (version === versionRef.current) {
         setError(
@@ -130,59 +155,13 @@ export function useJadeDecoration(email?: string) {
             : "Chưa lưu được trang trí."
         );
       }
+      return false;
     } finally {
       if (version === versionRef.current) {
         lockRef.current = false;
         setBusy(false);
       }
     }
-  };
-
-  const useVirtualChicken = async () => {
-    if (!isDemoMode()) throw new Error("Gà ảo tiêu hao chỉ dùng trong Demo Mode.");
-    if (loading || lockRef.current) return;
-    if (virtualChickenStock < 1) throw new Error("Kho demo đã hết gà ảo.");
-    const version = versionRef.current;
-    const previousSelection = selected;
-    const requestId = `altar-chicken:${crypto.randomUUID()}`;
-    lockRef.current = true;
-    setBusy(true);
-    setError("");
-    try {
-      await apiRequest<{ itemCode: ItemCode | null }>("/inventory/decoration", {
-        method: "POST",
-        body: JSON.stringify({ itemCode: "BOILED_CHICKEN" }),
-      });
-      const nextState: DemoCommerceState = consumeDemoInventory("virtualChickens", 1, requestId);
-      if (version === versionRef.current) {
-        setSelected("BOILED_CHICKEN");
-        setItems((current) => current.some((item) => item.code === "BOILED_CHICKEN")
-          ? current
-          : [...current, { code: "BOILED_CHICKEN", name: "Gà luộc mâm lễ", quantity: 1, equipped: true }]);
-        setVirtualChickenStock(nextState.inventory.virtualChickens);
-        window.dispatchEvent(new Event("tltl-demo-inventory-change"));
-      }
-    } catch (cause) {
-      try {
-        await apiRequest("/inventory/decoration", {
-          method: "POST",
-          body: JSON.stringify({ itemCode: previousSelection }),
-        });
-      } catch { /* Preserve the original operation error. */ }
-      if (version === versionRef.current) {
-        setError(cause instanceof Error ? cause.message : "Chưa dâng được gà ảo.");
-      }
-      throw cause;
-    } finally {
-      if (version === versionRef.current) {
-        lockRef.current = false;
-        setBusy(false);
-      }
-    }
-  };
-
-  const syncDemoCommerceState = (commerceState: DemoCommerceState) => {
-    setVirtualChickenStock(commerceState.inventory.virtualChickens);
   };
 
   return {
@@ -192,10 +171,7 @@ export function useJadeDecoration(email?: string) {
     loading,
     busy,
     error,
-    virtualChickenStock,
     change,
-    useVirtualChicken,
-    syncDemoCommerceState,
     retry: () => setReload((value) => value + 1),
   };
 }

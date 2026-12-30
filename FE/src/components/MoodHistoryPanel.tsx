@@ -1,127 +1,435 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, ArrowRight, CalendarDays, LoaderCircle } from "lucide-react";
-import { apiRequest } from "../lib/api";
-import { isDemoMode } from "../data/demoMode";
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight, CheckCircle2, LogIn } from "lucide-react";
+import { apiRequest, getSessionGeneration, isSessionCurrent } from "../lib/api";
+import { MOODS_LIST } from "../data/moodCatalog";
+import { buildMoodBreakdown } from "../data/moodJourneyHelpers";
+import { useLocalDay } from "../hooks/useLocalDay";
+import { historyAnchor, historyCounts, historyWindow } from "../lib/moodHistory";
+import {
+  rangeLabel,
+  shiftPeriod,
+  startOfPeriod,
+  type Period,
+} from "../lib/moodPeriod";
 
-type CheckIn = { id: string; mood: string; contextKey: string; note: string | null; createdAt: string; actionDone: boolean };
 type History = {
-  anchor: string; period: "week" | "month"; range: { start: string; end: string }; timezone: string; scope: "all_check_ins";
-  summary: { total: number; byMood: Array<{ mood: string; count: number }>; byDay: Array<{ day: string; count: number }> };
-  items: CheckIn[]; pagination: { page: number; pageSize: number; total: number; pages: number };
+  summary: {
+    total: number;
+    byMood: { mood: string; count: number }[];
+    byDay: { day: string; count: number }[];
+  };
+  items: {
+    id: string;
+    mood: string;
+    createdAt: string;
+    note: string | null;
+    actionDone: boolean;
+  }[];
+  pagination: { pageSize: number; page: number; pages: number; total: number };
 };
 
-function localToday() {
-  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
-  return parts;
-}
+const stamp = new Intl.DateTimeFormat("vi-VN", {
+  timeZone: "Asia/Ho_Chi_Minh",
+  dateStyle: "medium",
+  timeStyle: "short",
+});
 
-export function MoodHistoryPanel({ isLoggedIn }: { isLoggedIn: boolean }) {
-  const [period, setPeriod] = useState<"week" | "month">("week");
-  const [anchor, setAnchor] = useState(localToday);
+const control =
+  "min-h-10 rounded-xl border border-line bg-surface px-3 text-sm font-medium text-ink transition-colors hover:border-accent/45 disabled:opacity-40 cursor-pointer";
+
+export function MoodHistoryPanel({
+  isLoggedIn,
+  onGoToLogin,
+}: {
+  isLoggedIn: boolean;
+  onGoToLogin?: () => void;
+}) {
+  const today = useLocalDay(true);
+  const [period, setPeriod] = useState<Period>("week");
+  const [past, setPast] = useState<string | null>(null);
+  const anchor = past ?? today;
+  const current = startOfPeriod(anchor, period) >= startOfPeriod(today, period);
   const [mood, setMood] = useState("");
   const [page, setPage] = useState(1);
   const [reload, setReload] = useState(0);
-  const [data, setData] = useState<History | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [result, setResult] = useState<{
+    key: string;
+    data: (History & { days: number; first: number; end: number }) | null;
+  }>();
+  const params = new URLSearchParams({
+    period,
+    anchor,
+    page: String(page),
+    pageSize: "20",
+  });
+  if (mood) params.set("mood", mood);
+  const query = params.toString();
+  const generation = getSessionGeneration();
+  const key = JSON.stringify([generation, query, reload]);
+  const data = result?.key === key ? result.data : undefined;
 
   useEffect(() => {
     if (!isLoggedIn) return;
-    if (isDemoMode()) {
-      const days = [0, 1, 3, 5, 6];
-      const moods = ["An yên", "Biết ơn", "Bình an", "Hy vọng", "An yên"];
-      const items: CheckIn[] = days.map((offset, index) => {
-        const date = new Date(`${anchor}T12:00:00+07:00`);
-        date.setDate(date.getDate() - offset);
-        return {
-          id: `demo-checkin-${index}`,
-          mood: moods[index],
-          contextKey: "general",
-          note: ["Dành một chút thời gian cho gia đình.", "Hoàn thành việc còn dang dở.", "Tâm trí nhẹ nhàng hơn.", "Mong mọi điều thuận lợi.", "Biết ơn những điều giản dị."][index],
-          createdAt: date.toISOString(),
-          actionDone: index % 2 === 0,
-        };
-      }).filter((item) => !mood || item.mood === mood);
-      const counts = items.reduce<Record<string, number>>((result, item) => {
-        result[item.mood] = (result[item.mood] ?? 0) + 1;
-        return result;
-      }, {});
-      const summary = {
-        total: items.length,
-        byMood: Object.entries(counts).map(([label, count]) => ({ mood: label, count })),
-        byDay: items.map((item) => ({ day: item.createdAt.slice(0, 10), count: 1 })),
-      };
-      setData({
-        anchor,
-        period,
-        range: { start: anchor, end: anchor },
-        timezone: "Asia/Ho_Chi_Minh",
-        scope: "all_check_ins",
-        summary,
-        items,
-        pagination: { page: 1, pageSize: 20, total: items.length, pages: 1 },
+    const controller = new AbortController();
+    const valid = () => !controller.signal.aborted && isSessionCurrent(generation);
+    apiRequest<History>("/mood/check-ins/history?" + query, {
+      signal: controller.signal,
+      cache: "no-store",
+    })
+      .then((value) => {
+        if (!valid()) return;
+        const { pageSize, total, pages } = value.pagination;
+        const { target, first, end } = historyWindow(page, pageSize, total);
+        if (page !== target) {
+          setPage(target);
+          return;
+        }
+        const days = historyCounts(value.summary, mood, total);
+        if (
+          value.pagination.page !== page ||
+          pageSize !== 20 ||
+          pages !== Math.ceil(total / pageSize) ||
+          value.items.length !== (total ? end - first + 1 : 0) ||
+          value.items.some(
+            (item) =>
+              !Number.isFinite(Date.parse(item.createdAt)) ||
+              (mood && item.mood !== mood),
+          )
+        ) {
+          throw new Error("Invalid history page");
+        }
+        setResult({ key, data: { ...value, days, first, end } });
+      })
+      .catch(() => {
+        if (valid()) setResult({ key, data: null });
       });
-      setLoading(false);
-      setError("");
-      return;
-    }
-    const params = new URLSearchParams({ period, anchor, page: String(page), pageSize: "20" });
-    if (mood) params.set("mood", mood);
-    let active = true;
-    setLoading(true);
-    setError("");
-    apiRequest<History>(`/mood/check-ins/history?${params}`)
-      .then((result) => { if (active) setData(result); })
-      .catch((cause) => { if (active) { setData(null); setError(cause instanceof Error ? cause.message : "Chưa tải được lịch sử check-in."); } })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [isLoggedIn, period, anchor, mood, page, reload]);
+    return () => controller.abort();
+  }, [isLoggedIn, generation, key, query, page, mood]);
 
-  const movePeriod = (direction: -1 | 1) => {
-    const [year, month, day] = anchor.split("-").map(Number);
-    const date = new Date(Date.UTC(year, month - 1, period === "month" ? 1 : day, 12));
-    if (period === "month") date.setUTCMonth(date.getUTCMonth() + direction);
-    else date.setUTCDate(date.getUTCDate() + direction * 7);
-    setAnchor(`${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`);
+  const listTitle = useRef<HTMLHeadingElement>(null);
+  const returnToList = useRef(false);
+  useEffect(() => {
+    if (!returnToList.current || data === undefined) return;
+    returnToList.current = false;
+    listTitle.current?.focus({ preventScroll: true });
+    listTitle.current?.scrollIntoView({ block: "start" });
+  }, [data]);
+
+  function changePage(next: number) {
+    returnToList.current = true;
+    setPage(next);
+  }
+
+  function move(delta: -1 | 1) {
+    returnToList.current = false;
+    const next = shiftPeriod(anchor, period, delta, today);
+    setPast(next === today ? null : next);
     setPage(1);
-  };
+  }
 
-  return <section className="mb-10 rounded-3xl border border-line bg-surface p-5 sm:p-7" aria-labelledby="mood-history-title">
-    <div className="flex flex-wrap items-start justify-between gap-4">
-      <div>
-        <h2 id="mood-history-title" className="font-display text-xl font-semibold text-ink">Tổng kết cảm xúc</h2>
-        <p className="mt-1 text-sm text-muted">Thống kê từ mọi check-in đã ghi nhận ở tài khoản, dù kết quả có được lưu vào sổ tay hay chưa. Chỉ bộ lọc mới tác động tới danh sách bên dưới.</p>
-      </div>
-      <div className="flex gap-2" role="group" aria-label="Khoảng thời gian">
-        {(["week", "month"] as const).map((value) => <button key={value} type="button" onClick={() => { setPeriod(value); setPage(1); }} aria-pressed={period === value} className={`min-h-10 rounded-xl border px-3 text-sm ${period === value ? "border-accent bg-accent-soft text-accent" : "border-line text-muted"}`}>{value === "week" ? "Theo tuần" : "Theo tháng"}</button>)}
-      </div>
-    </div>
+  const breakdown = data
+    ? buildMoodBreakdown(data.summary.byMood, data.summary.total)
+    : [];
 
-    {!isLoggedIn ? <p className="mt-5 rounded-xl bg-surface-soft p-4 text-sm text-muted">Đăng nhập để xem lịch sử check-in của tài khoản.</p> : <>
-      <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <button type="button" aria-label="Khoảng trước" onClick={() => movePeriod(-1)} className="grid h-10 w-10 place-items-center rounded-xl border border-line text-accent"><ArrowLeft className="h-4 w-4" /></button>
-          <button type="button" aria-label="Khoảng sau" onClick={() => movePeriod(1)} disabled={anchor >= localToday()} className="grid h-10 w-10 place-items-center rounded-xl border border-line text-accent disabled:opacity-40"><ArrowRight className="h-4 w-4" /></button>
-          <span className="inline-flex items-center gap-1.5 text-sm text-ink"><CalendarDays className="h-4 w-4 text-accent" />{data ? `${data.range.start} – ${data.range.end}` : anchor}</span>
+  return (
+    <section
+      className="mb-8 min-w-0 rounded-3xl border border-line bg-surface p-5 sm:p-6 text-ink shadow-xs"
+      aria-labelledby="mood-history-title"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <span className="text-[11px] font-bold uppercase tracking-wider text-accent">
+            Theo dõi nhịp cảm xúc
+          </span>
+          <h2
+            id="mood-history-title"
+            className="font-display text-xl font-bold text-ink"
+          >
+            Tổng kết cảm xúc
+          </h2>
         </div>
-        <label className="text-sm text-muted">Lọc danh sách
-          <select className="ml-2 min-h-10 rounded-xl border border-line bg-surface px-3 text-ink" value={mood} onChange={(event) => { setMood(event.target.value); setPage(1); }}>
-            <option value="">Mọi cảm xúc</option>{(data?.summary.byMood ?? []).map(({ mood: value }) => <option key={value} value={value}>{value}</option>)}
-          </select>
-        </label>
+
+        {isLoggedIn && (
+          <div className="flex gap-2" role="group" aria-label="Khoảng thời gian">
+            {(["week", "month"] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={period === value}
+                onClick={() => {
+                  returnToList.current = false;
+                  setPast(historyAnchor(past, today, value));
+                  setPeriod(value);
+                  setPage(1);
+                }}
+                className={`journey-chip ${value === period ? "journey-chip--active" : ""}`}
+              >
+                {value === "week" ? "Theo tuần" : "Theo tháng"}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
-      {loading ? <p role="status" className="mt-5 flex items-center gap-2 text-sm text-muted"><LoaderCircle className="h-4 w-4 animate-spin" />Đang tải dữ liệu check-in…</p> : error ? <div role="alert" className="mt-5 rounded-xl border border-danger/30 bg-danger-soft p-4 text-sm text-danger">{error}<button type="button" onClick={() => setReload((value) => value + 1)} className="ml-3 underline">Thử lại</button></div> : data && <>
-        <div className="mt-5 rounded-2xl bg-surface-soft p-4">
-          <p className="text-lg font-semibold text-ink">{data.summary.total} lượt check-in</p>
-          <div className="mt-3 flex flex-wrap gap-2">{data.summary.byMood.map(({ mood: label, count }) => <span key={label} className="rounded-full border border-line bg-surface px-3 py-1.5 text-xs text-ink">{label}: <strong>{count}</strong></span>)}</div>
-          <p className="mt-3 text-xs text-muted">Ngày không có lượt check-in là thiếu dữ liệu, không được tính thành cảm xúc nào. Múi giờ: Việt Nam.</p>
+
+      {!isLoggedIn ? (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface-soft/50 p-4">
+          <p className="text-sm text-muted">
+            Đăng nhập để xem lịch sử cảm xúc và tổng kết tuần/tháng của bạn.
+          </p>
+          {onGoToLogin && (
+            <button
+              type="button"
+              onClick={onGoToLogin}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-action px-4 py-2 text-xs font-semibold text-on-action hover:bg-action-hover transition-colors cursor-pointer"
+            >
+              <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Đăng nhập ngay</span>
+            </button>
+          )}
         </div>
-        <div className="mt-5">
-          <h3 className="font-semibold text-ink">Lịch sử check-in</h3>
-          {data.items.length ? <ul className="mt-2 divide-y divide-line">{data.items.map((item) => <li key={item.id} className="py-3"><div className="flex flex-wrap justify-between gap-2"><span className="font-medium text-ink">{item.mood}</span><time className="text-sm text-muted">{new Intl.DateTimeFormat("vi-VN", { timeZone: data.timezone, dateStyle: "medium", timeStyle: "short" }).format(new Date(item.createdAt))}</time></div>{item.note && <p className="mt-1 whitespace-pre-wrap text-sm text-muted">{item.note}</p>}</li>)}</ul> : <p className="mt-2 text-sm text-muted">Không có check-in trong khoảng thời gian và bộ lọc này.</p>}
-          {data.pagination.pages > 1 && <div className="mt-4 flex items-center justify-between"><button type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)} className="rounded-xl border border-line px-3 py-2 text-sm disabled:opacity-40">Trang trước</button><span className="text-sm text-muted">Trang {data.pagination.page} / {data.pagination.pages} · {data.pagination.total} lượt</span><button type="button" disabled={page >= data.pagination.pages} onClick={() => setPage((value) => value + 1)} className="rounded-xl border border-line px-3 py-2 text-sm disabled:opacity-40">Trang sau</button></div>}
-        </div>
-      </>}
-    </>}
-  </section>;
+      ) : (
+        <>
+          <div className="mt-4 grid grid-cols-[44px_1fr_44px] items-center gap-2">
+            <button
+              type="button"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-surface text-ink hover:border-accent hover:text-accent transition-colors cursor-pointer !min-h-0"
+              aria-label="Khoảng trước"
+              onClick={() => move(-1)}
+            >
+              <ArrowLeft size={16} />
+            </button>
+            <span
+              className="min-w-0 text-center text-sm font-semibold text-ink text-balance"
+              aria-live="polite"
+            >
+              {rangeLabel(anchor, period)}
+            </span>
+            <button
+              type="button"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-surface text-ink hover:border-accent hover:text-accent transition-colors disabled:opacity-35 cursor-pointer !min-h-0"
+              aria-label="Khoảng sau"
+              disabled={current}
+              onClick={() => move(1)}
+            >
+              <ArrowRight size={16} />
+            </button>
+          </div>
+
+          {!current && (
+            <div className="mt-1 text-center">
+              <button
+                type="button"
+                className="text-xs font-semibold text-accent hover:underline cursor-pointer !min-h-0 py-1.5"
+                onClick={() => {
+                  returnToList.current = false;
+                  setPast(null);
+                  setPage(1);
+                }}
+              >
+                Về {period === "week" ? "tuần" : "tháng"} này
+              </button>
+            </div>
+          )}
+
+          {data && (
+            <div className="mt-4 rounded-2xl border border-line/80 bg-surface-soft/55 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold text-sm text-ink">
+                  {data.summary.total} lượt ghi nhận · {data.days} ngày có ghi nhận
+                </p>
+                <span className="text-xs text-muted">Giờ Việt Nam (UTC+7)</span>
+              </div>
+
+              {breakdown.length > 0 && (
+                <div className="space-y-2.5 pt-1">
+                  {breakdown.map((entry) => (
+                    <div key={entry.mood} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs font-medium">
+                        <span className="text-ink font-semibold">
+                          {entry.mood}
+                        </span>
+                        <span className="text-muted tabular-nums">
+                          {entry.count} lượt · {entry.percent}%
+                        </span>
+                      </div>
+                      <div className="journey-mood-bar-track" aria-hidden="true">
+                        <div
+                          className="journey-mood-bar-fill"
+                          style={{ width: `${entry.percent}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <p className="text-xs text-muted leading-relaxed">
+                Tính mọi lượt check-in trong khoảng thời gian này, kể cả khi bạn
+                chưa lưu lời gợi mở. Bộ lọc chỉ áp dụng cho danh sách bên dưới.
+              </p>
+            </div>
+          )}
+
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2.5">
+            <h3
+              ref={listTitle}
+              tabIndex={-1}
+              className="scroll-mt-28 font-display text-base font-bold text-ink"
+            >
+              Lịch sử cảm xúc
+            </h3>
+            <select
+              aria-label="Lọc lịch sử theo cảm xúc"
+              className={control + " w-full min-w-0 sm:w-auto"}
+              value={mood}
+              onChange={(e) => {
+                returnToList.current = false;
+                setMood(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="">Mọi cảm xúc</option>
+              {MOODS_LIST.map((x) => (
+                <option key={x.key} value={x.key}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {data === undefined ? (
+            <div
+              role="status"
+              aria-label="Đang tải lịch sử cảm xúc"
+              className="mt-4 space-y-3 animate-pulse"
+            >
+              <div className="h-20 rounded-2xl bg-surface-soft" />
+              {Array.from({ length: 3 }, (_, idx) => (
+                <div
+                  key={idx}
+                  className="h-14 rounded-xl border border-line bg-surface-soft/50"
+                />
+              ))}
+            </div>
+          ) : data === null ? (
+            <div
+              role="alert"
+              className="mt-4 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>Chưa tải được lịch sử cảm xúc.</span>
+              <button
+                type="button"
+                className="font-semibold underline cursor-pointer !min-h-0"
+                onClick={() => setReload((n) => n + 1)}
+              >
+                Thử lại
+              </button>
+            </div>
+          ) : (
+            <>
+              <p role="status" className="mt-2.5 text-xs text-muted">
+                {data.pagination.total > 0
+                  ? `Hiển thị ${data.first}–${data.end} trong ${data.pagination.total} lượt`
+                  : "0 lượt"}
+                {mood && ` · ${mood}`}
+              </p>
+
+              {data.items.length ? (
+                <ul className="mt-2 divide-y divide-line">
+                  {data.items.map((item) => (
+                    <li key={item.id} className="min-w-0 py-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center rounded-full border border-accent/20 bg-accent-soft px-2.5 py-0.5 text-xs font-semibold text-accent">
+                          {item.mood}
+                        </span>
+                        <time
+                          dateTime={item.createdAt}
+                          className="text-xs text-muted tabular-nums"
+                        >
+                          {stamp.format(new Date(item.createdAt))}
+                        </time>
+                      </div>
+                      {item.actionDone && (
+                        <p className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-success">
+                          <CheckCircle2
+                            className="h-3.5 w-3.5"
+                            aria-hidden="true"
+                          />
+                          <span>Đã hoàn thành hành động gợi ý</span>
+                        </p>
+                      )}
+                      {item.note && (
+                        <details className="text-sm mt-1">
+                          <summary
+                            className="min-h-9 cursor-pointer py-1.5 text-xs font-semibold text-accent"
+                            aria-label={
+                              "Tâm sự ngày " +
+                              stamp.format(new Date(item.createdAt))
+                            }
+                          >
+                            Tâm sự của bạn
+                          </summary>
+                          <p className="max-w-prose whitespace-pre-wrap rounded-xl border border-line bg-surface-soft p-3 text-sm leading-relaxed text-ink [overflow-wrap:anywhere]">
+                            {item.note}
+                          </p>
+                        </details>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="mt-4 rounded-xl border border-dashed border-line bg-surface-soft/45 p-5 text-center text-sm text-muted">
+                  <p>
+                    {mood
+                      ? "Không có lượt ghi nhận phù hợp."
+                      : "Bạn chưa ghi nhận cảm xúc trong khoảng này."}
+                  </p>
+                  {mood && (
+                    <button
+                      type="button"
+                      className="mt-2 font-semibold text-accent underline cursor-pointer !min-h-0"
+                      onClick={() => {
+                        setMood("");
+                        setPage(1);
+                      }}
+                    >
+                      Bỏ lọc
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {data.pagination.pages > 1 && (
+                <div
+                  role="navigation"
+                  aria-label="Phân trang lịch sử cảm xúc"
+                  className="mt-4 grid grid-cols-2 items-center gap-2 sm:flex sm:justify-between"
+                >
+                  <button
+                    type="button"
+                    className={control}
+                    disabled={page <= 1}
+                    onClick={() => changePage(page - 1)}
+                  >
+                    Trang trước
+                  </button>
+                  <span className="order-first col-span-2 text-center text-xs font-medium text-muted sm:order-none tabular-nums">
+                    Trang {page} / {data.pagination.pages}
+                  </span>
+                  <button
+                    type="button"
+                    className={control}
+                    disabled={page >= data.pagination.pages}
+                    onClick={() => changePage(page + 1)}
+                  >
+                    Trang sau
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
 }

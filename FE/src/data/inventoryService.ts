@@ -1,6 +1,12 @@
 import { apiRequest } from "../lib/api";
-import { isDemoMode } from "./demoMode";
-import { consumeDemoInventory, loadDemoCommerceState } from "./demoCommerceService";
+
+export interface DigitalInventoryItem {
+  code: string;
+  name?: string;
+  kind?: string;
+  quantity: number;
+  equipped?: boolean;
+}
 
 export interface LanternUseReceipt {
   id: string;
@@ -8,16 +14,20 @@ export interface LanternUseReceipt {
   replayed: boolean;
 }
 
+export async function loadInventory(): Promise<DigitalInventoryItem[]> {
+  const result = await apiRequest<{ items: DigitalInventoryItem[] }>("/inventory");
+  return Array.isArray(result.items) ? result.items : [];
+}
+
+export async function loadRoyalLanternCount(): Promise<number> {
+  const items = await loadInventory();
+  const entry = items.find((item) => item.code === "ROYAL_LANTERN");
+  return typeof entry?.quantity === "number" && entry.quantity > 0
+    ? entry.quantity
+    : 0;
+}
+
 export function useRoyalLantern(requestId: string) {
-  if (isDemoMode()) {
-    try {
-      const prior = loadDemoCommerceState().inventoryUses.some((use) => use.requestId === requestId);
-      consumeDemoInventory("royalLanterns", 1, requestId);
-      return Promise.resolve({ id: `demo-${requestId}`, itemCode: "ROYAL_LANTERN", replayed: prior } satisfies LanternUseReceipt);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-  }
   return apiRequest<LanternUseReceipt>(
     "/inventory/royal-lantern/use",
     {
@@ -25,8 +35,4 @@ export function useRoyalLantern(requestId: string) {
       body: JSON.stringify({ requestId }),
     }
   );
-}
-
-export function getDemoRoyalLanternStock(): number {
-  return loadDemoCommerceState().inventory.royalLanterns;
 }
